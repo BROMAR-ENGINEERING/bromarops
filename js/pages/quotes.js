@@ -1,6 +1,6 @@
 /* ============================================================
    BROMAR OPS — QUOTES PAGE
-   V1.83
+   V1.84
    Repo path: js/pages/quotes.js
    ============================================================ */
 
@@ -504,7 +504,9 @@ window.BromarPages.quotes = {
     }
     /* Display number for a revision. Legacy numbers ending in "Q<n>"
        bump the Q number (BE5685 Q1 → BE5685 Q2 for the 2nd version);
-       everything else appends -R<n>. version 1 is the original. */
+       other legacy numbers (e.g. BE5841) are treated as Q1, so the 2nd
+       version becomes "BE5841 Q2". Only system BQ###### numbers keep
+       the -R<n> suffix. version 1 is the original. */
     function displayNumber(q) {
       if (q.version <= 1) return q.rootNumber;
       const m = /^(.*\bQ)(\d+)\s*$/i.exec(q.rootNumber || '');
@@ -512,7 +514,11 @@ window.BromarPages.quotes = {
         const base = parseInt(m[2], 10);
         return `${m[1]}${base + (q.version - 1)}`;
       }
-      return `${q.rootNumber}-R${q.version - 1}`;
+      const root = q.rootNumber || '';
+      if (root && !new RegExp('^' + QUOTE_PREFIX + '\\d+$', 'i').test(root.trim())) {
+        return `${root} Q${q.version}`;
+      }
+      return `${root}-R${q.version - 1}`;
     }
     function docLabel(q) { return q.docType === 'estimate' ? 'Estimate' : 'Quote'; }
     function fmt(n) { return '$' + (Number(n) || 0).toLocaleString('en-AU', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
