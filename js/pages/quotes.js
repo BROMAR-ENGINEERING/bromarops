@@ -7,7 +7,7 @@
 window.BromarPages = window.BromarPages || {};
 window.BromarPages.quotes = {
   title: 'Quotes',
-  version: 'V1.83',
+  version: 'V1.84',
 
   render(container) {
     const versionEl = document.getElementById('app-version');
@@ -150,6 +150,9 @@ window.BromarPages.quotes = {
     let filterStatus = 'all';
     let filterDocType = 'all';
     let searchTerm = '';
+    let listTab = 'active';          // 'active' | 'archive'
+    let filterClient = 'all', filterPrep = 'all';
+    const expandedRoots = new Set();
     let saveTimer = null;
     let pendingSaves = new Map();
 
@@ -177,6 +180,9 @@ window.BromarPages.quotes = {
         acceptedJobNumber: r.accepted_job_number || '',
         acceptedAt: r.accepted_at || null,
         editedAfterPublish: !!r.edited_after_publish,
+        archivedAt: r.archived_at || null,
+        archivedBy: r.archived_by || '',
+        archiveReason: r.archive_reason || '',
         reviewStatus: r.review_status || '',
         reviewRequestedBy: r.review_requested_by || '',
         reviewedBy: r.reviewed_by || '',
@@ -225,6 +231,9 @@ window.BromarPages.quotes = {
           reviewed_at: q.reviewedAt || null,
           review_note: q.reviewNote || null
         }),
+        archived_at: q.archivedAt || null,
+        archived_by: q.archivedBy || null,
+        archive_reason: q.archiveReason || null,
         sections: q.sections || [],
         converted_to_quote_id: q.convertedToQuoteId || null,
         converted_to_quote_number: q.convertedToQuoteNumber || null,
@@ -850,18 +859,17 @@ window.BromarPages.quotes = {
     function renderDashboard() {
       setVersionBadge(true);
       const counts = { accepted: 0, pending: 0, inProgress: 0, rejected: 0 };
-      quotes.forEach(q => { counts[effectiveStatus(q)]++; });
-      const filtered = filterQuotes();
+      groupList().forEach(g => { if (!!g.latest.archivedAt === (listTab === 'archive')) counts[effectiveStatus(g.latest)]++; });
       container.innerHTML = `
         <div class="page-title-wrapper">
           <h1>Quotes &amp; Estimates</h1>
-          <p class="subtitle">Quote tracking dashboard and traffic-light overview</p>
+          <p class="subtitle">${listTab === 'archive' ? 'Archived quotes' : 'What needs attention'}</p>
         </div>
         <div class="quote-stats">
           ${statCard('accepted', 'Accepted', counts.accepted, 'green')}
           ${statCard('pending', 'Pending', counts.pending, 'amber')}
           ${statCard('inProgress', 'In Progress', counts.inProgress, 'red')}
-          ${statCard('all', 'All Documents', quotes.length, 'neutral')}
+          ${statCard('all', listTab === 'archive' ? 'Archived' : 'All Open', counts.accepted + counts.pending + counts.inProgress + counts.rejected, 'neutral')}
         </div>
         <div class="card">
           <div class="quote-toolbar">
@@ -871,6 +879,12 @@ window.BromarPages.quotes = {
             <div class="filter-pills">
               ${pill('all','All Statuses')} ${pill('accepted','Accepted','green')} ${pill('pending','Pending','amber')} ${pill('inProgress','In Progress','red')}
             </div>
+            <div class="filter-pills">
+              <button class="filter-pill ${listTab === 'active' ? 'active' : ''}" data-tab="active">Active</button>
+              <button class="filter-pill ${listTab === 'archive' ? 'active' : ''}" data-tab="archive">Archive</button>
+            </div>
+            <select id="f-client" class="quote-input" style="width:auto"><option value="all">All clients</option>${[...new Set(quotes.map(x => x.client).filter(Boolean))].sort().map(c => `<option ${filterClient === c ? 'selected' : ''}>${escape(c)}</option>`).join('')}</select>
+            <select id="f-prep" class="quote-input" style="width:auto"><option value="all">All prepared by</option>${[...new Set(quotes.map(x => x.preparedBy || 'Unassigned'))].sort().map(c => `<option ${filterPrep === c ? 'selected' : ''}>${escape(c)}</option>`).join('')}</select>
             <div class="filter-pills doc-filter">
               ${docPill('all','All')} ${docPill('quote','Quotes')} ${docPill('estimate','Estimates')}
             </div>
@@ -881,10 +895,13 @@ window.BromarPages.quotes = {
             </div>
           </div>
           <div class="quote-list">
-            ${filtered.length === 0 ? '<div class="empty-state">No documents match your filters.</div>' : filtered.map(quoteRow).join('')}
+            ${listHtml()}
           </div>
         </div>
       `;
+      document.querySelectorAll('[data-tab]').forEach(el => el.addEventListener('click', () => { listTab = el.dataset.tab; filterStatus = 'all'; rerender(); }));
+      document.getElementById('f-client').addEventListener('change', e => { filterClient = e.target.value; rerender(); });
+      document.getElementById('f-prep').addEventListener('change', e => { filterPrep = e.target.value; rerender(); });
       document.getElementById('new-quote-btn').addEventListener('click', () => openNewQuoteDialog('quote'));
       document.getElementById('new-estimate-btn').addEventListener('click', () => openNewQuoteDialog('estimate'));
       document.getElementById('quote-settings-btn').addEventListener('click', openSettingsDialog);
@@ -893,6 +910,98 @@ window.BromarPages.quotes = {
       document.querySelectorAll('[data-pill-status]').forEach(el => el.addEventListener('click', () => { filterStatus = el.dataset.pillStatus; rerender(); }));
       document.querySelectorAll('[data-pill-doc]').forEach(el => el.addEventListener('click', () => { filterDocType = el.dataset.pillDoc; rerender(); }));
       bindRowActions();
+    }
+
+    /* ── GROUPING / ARCHIVE ── */
+    function revisionsOf(root) { return quotes.filter(x => x.rootNumber === root).sort((a, b) => b.version - a.version); }
+    function latestOf(q) { return revisionsOf(q.rootNumber)[0] || q; }
+    function isSuperseded(q) { return latestOf(q).id !== q.id; }
+    function groupList() {
+      const map = new Map();
+      quotes.forEach(q => { if (!map.has(q.rootNumber)) map.set(q.rootNumber, []); map.get(q.rootNumber).push(q); });
+      return [...map.values()].map(revs => { revs.sort((a, b) => b.version - a.version); return { latest: revs[0], revs }; });
+    }
+    async function archiveGroup(q, reason) {
+      let by = '';
+      try { const e = await window.BromarAuth?.employee?.(); by = (e && (e.name || e.full_name)) || window.BromarAuth?.user?.()?.email || ''; } catch (_) {}
+      const now = new Date().toISOString(), lat = latestOf(q);
+      const revs = revisionsOf(q.rootNumber);
+      revs.forEach(r => { r.archivedAt = now; r.archivedBy = by; r.archiveReason = r.id === lat.id ? reason : 'superseded'; });
+      const res = await Promise.all(revs.map(saveQuoteNow));
+      return res.every(Boolean);
+    }
+    async function unarchiveGroup(root) {
+      const revs = revisionsOf(root);
+      revs.forEach(r => { r.archivedAt = null; r.archivedBy = ''; r.archiveReason = ''; });
+      return (await Promise.all(revs.map(saveQuoteNow))).every(Boolean);
+    }
+    async function setOutcome(q, status) {
+      q.status = status;
+      if (status === 'accepted') q.acceptedAt = q.acceptedAt || new Date().toISOString();
+      const ok = await archiveGroup(q, status);
+      if (!ok) toast('Could not archive the quote group.');
+      return ok;
+    }
+    function validUntil(q) {
+      const d = new Date(q.publishedAt || q.createdAt); if (isNaN(d)) return null;
+      d.setDate(d.getDate() + (q.validDays || 30)); return d;
+    }
+    /* null | 'expired' | 'soon' (within 7 days of expiry) */
+    function expiryFlag(q) {
+      const d = validUntil(q); if (!d) return null;
+      const days = (d - new Date()) / 86400000;
+      return days < 0 ? 'expired' : (days <= 7 ? 'soon' : null);
+    }
+    function needsAction(q) {
+      return q.status === 'draft' || q.status === 'allocated' || !!q.editedAfterPublish
+        || q.reviewStatus === 'in_review' || q.reviewStatus === 'changes';
+    }
+    function groupRow(g) {
+      const q = g.latest, n = g.revs.length, open = expandedRoots.has(q.rootNumber);
+      const flag = (!q.archivedAt && q.status === 'sent') ? expiryFlag(q) : null;
+      const arch = q.archivedAt
+        ? `<span class="row-badge badge-amber" title="${escape(q.archivedBy || '')}">Archived${q.archiveReason ? ' · ' + escape(q.archiveReason) : ''}</span>` : '';
+      const flagHtml = flag ? `<span class="row-badge badge-${flag === 'expired' ? 'red' : 'amber'}">${flag === 'expired' ? 'Expired' : 'Expiring soon'}</span>` : '';
+      const revBadge = `<span class="row-badge badge-est">Rev ${q.version}</span>${n > 1 ? `<span class="row-badge badge-convert">${n} revisions</span>` : ''}`;
+      let html = quoteRow(q, { extra: revBadge + arch + flagHtml, group: n > 1 });
+      if (n > 1 && open) {
+        html += `<div class="rev-list">${g.revs.map(r => `
+          <div class="rev-row" data-rev-id="${r.id}">
+            <span>${escape(displayNumber(r))}</span><span>v${r.version}</span><span>${escape(statusLabel(r))}</span>
+            <span>${formatDate(r.publishedAt || r.createdAt)}</span><span>${escape(r.preparedBy || 'Unassigned')}</span>
+            ${r.id !== q.id ? '<span class="row-badge badge-amber">Superseded · read-only</span>' : '<span class="row-badge badge-green">Latest</span>'}
+          </div>`).join('')}</div>`;
+      }
+      return `<div class="quote-group">${html}</div>`;
+    }
+    function matchesCommon(q) {
+      const term = searchTerm.toLowerCase();
+      const hay = g => g.revs.some(r => displayNumber(r).toLowerCase().includes(term) || (r.rootNumber || '').toLowerCase().includes(term));
+      return { term, hay };
+    }
+    function visibleGroups() {
+      const { term, hay } = matchesCommon();
+      return groupList().filter(g => {
+        const q = g.latest;
+        if (!!q.archivedAt !== (listTab === 'archive')) return false;
+        if (filterDocType !== 'all' && q.docType !== filterDocType) return false;
+        if (filterClient !== 'all' && q.client !== filterClient) return false;
+        if (filterPrep !== 'all' && (q.preparedBy || 'Unassigned') !== filterPrep) return false;
+        if (filterStatus !== 'all' && effectiveStatus(q) !== filterStatus) return false;
+        return !term || hay(g) || q.client.toLowerCase().includes(term) || (q.siteName || '').toLowerCase().includes(term) || (q.nickname || '').toLowerCase().includes(term);
+      });
+    }
+    function listHtml() {
+      const gs = visibleGroups();
+      if (!gs.length) return '<div class="empty-state">No documents match your filters.</div>';
+      const byNew = (a, b) => (b.latest.createdAt || '').localeCompare(a.latest.createdAt || '');
+      if (listTab === 'archive') return gs.sort((a, b) => (b.latest.archivedAt || '').localeCompare(a.latest.archivedAt || '')).map(groupRow).join('');
+      const act = gs.filter(g => needsAction(g.latest)).sort(byNew);
+      const wait = gs.filter(g => !needsAction(g.latest) && g.latest.status === 'sent')
+        .sort((a, b) => (a.latest.publishedAt || a.latest.createdAt || '').localeCompare(b.latest.publishedAt || b.latest.createdAt || ''));
+      const rest = gs.filter(g => !act.includes(g) && !wait.includes(g)).sort(byNew);
+      const sec = (t, arr) => arr.length ? `<h3 class="quote-section-h">${t} <span class="row-badge badge-convert">${arr.length}</span></h3>${arr.map(groupRow).join('')}` : '';
+      return sec('Needs action', act) + sec('Awaiting client response', wait) + sec('Everything else open', rest);
     }
     function filterQuotes() {
       return quotes.filter(q => {
@@ -917,13 +1026,24 @@ window.BromarPages.quotes = {
           else if (action === 'convert') openAcceptDialog(id);
           else if (action === 'accept') openAcceptDialog(id);
           else if (action === 'delete') deleteQuote(id);
+          else if (action === 'archive') archiveGroup(quotes.find(x => x.id === id), 'other').then(() => rerender());
+          else if (action === 'unarchive') unarchiveGroup(quotes.find(x => x.id === id).rootNumber).then(() => rerender());
           else if (action === 'email') openEmailDialog(id);
         });
       });
       document.querySelectorAll('.quote-row').forEach(el => el.addEventListener('click', () => {
         const q = quotes.find(x => x.id === el.dataset.id);
+        if (q && el.dataset.group) {
+          if (expandedRoots.has(q.rootNumber)) expandedRoots.delete(q.rootNumber); else expandedRoots.add(q.rootNumber);
+          rerenderListOnly(); return;
+        }
         if (q && q.publishedAt) openPreview(el.dataset.id);
         else openEditor(el.dataset.id);
+      }));
+      document.querySelectorAll('.rev-row').forEach(el => el.addEventListener('click', () => {
+        const q = quotes.find(x => x.id === el.dataset.revId); if (!q) return;
+        if (isSuperseded(q) || q.archivedAt) openPreview(q.id);
+        else if (q.publishedAt) openPreview(q.id); else openEditor(q.id);
       }));
     }
     function statCard(s, label, count, color) {
@@ -935,13 +1055,13 @@ window.BromarPages.quotes = {
     function docPill(s, label) {
       return `<button class="filter-pill ${filterDocType === s ? 'active' : ''}" data-pill-doc="${s}">${label}</button>`;
     }
-    function quoteRow(q) {
+    function quoteRow(q, opt = {}) {
       const eff = effectiveStatus(q), color = statusColor(eff);
       const isPublished = !!q.publishedAt;
       const isEstimate = q.docType === 'estimate';
       const convertedBadge = q.convertedToQuoteId ? `<span class="row-badge badge-convert">→ ${escape(q.convertedToQuoteNumber)}</span>` : '';
       return `
-        <div class="quote-row" data-id="${q.id}">
+        <div class="quote-row" data-id="${q.id}" ${opt.group ? 'data-group="1"' : ''}>
           <div class="row-status stat-${color}"></div>
           <div class="row-main">
             <div class="row-top">
@@ -954,6 +1074,7 @@ window.BromarPages.quotes = {
               ${!isPublished && q.reviewStatus === 'approved' ? '<span class="row-badge badge-approved">Reviewed</span>' : ''}
               <span class="row-badge badge-${color}">${statusLabel(q)}</span>
               ${convertedBadge}
+              ${opt.extra || ''}
             </div>
             <div class="row-title">${escape(q.siteName || q.client || 'Untitled')}</div>
             <div class="row-meta">
@@ -972,14 +1093,14 @@ window.BromarPages.quotes = {
             ${isEstimate ? `<button class="icon-btn" data-action="convertEstimate" data-id="${q.id}" title="Convert to Quote">${ICON_CONVERT}</button>` : `<button class="icon-btn" data-action="newVersion" data-id="${q.id}" title="New revision">${ICON_COPY}</button>`}
             ${isPublished && q.docType === 'quote' && q.status !== 'accepted' && q.status !== 'converted' ? `<button class="icon-btn icon-accept" data-action="accept" data-id="${q.id}" title="Approve &amp; create job">${ICON_CHECK}</button>` : ''}
             ${q.status === 'accepted' && isPublished && q.docType === 'quote' ? `<button class="icon-btn icon-accept" data-action="accept" data-id="${q.id}" title="Edit job number">${ICON_CHECK}</button>` : ''}
+            <button class="icon-btn" data-action="${q.archivedAt ? 'unarchive' : 'archive'}" data-id="${q.id}" title="${q.archivedAt ? 'Unarchive' : 'Archive'}">${q.archivedAt ? '↩' : '▣'}</button>
             <button class="icon-btn icon-danger" data-action="delete" data-id="${q.id}" title="Delete">${ICON_TRASH}</button>
           </div>
         </div>`;
     }
     function rerenderListOnly() {
       const list = document.querySelector('.quote-list'); if (!list) return;
-      const filtered = filterQuotes();
-      list.innerHTML = filtered.length === 0 ? '<div class="empty-state">No documents match your filters.</div>' : filtered.map(quoteRow).join('');
+      list.innerHTML = listHtml();
       bindRowActions();
     }
 
@@ -1136,6 +1257,7 @@ window.BromarPages.quotes = {
     const editUnlocked = new Set();
     function openEditor(id) {
       const q = quotes.find(x => x.id === id);
+      if (q && isSuperseded(q)) { toast('Earlier revision — read-only.'); openPreview(id); return; }
       // Published/accepted docs open read-only until the user chooses.
       if (q && q.publishedAt && !editUnlocked.has(id)) {
         openPublishedEditPrompt(q);
@@ -1925,7 +2047,11 @@ window.BromarPages.quotes = {
       Object.entries(map).forEach(([id, fn]) => {
         const el = document.getElementById(id); if (!el) return;
         const ev = el.tagName === 'SELECT' ? 'change' : 'input';
-        el.addEventListener(ev, () => { fn(el.value); queueSave(q); refreshRailAmounts(q); });
+        el.addEventListener(ev, () => {
+          fn(el.value);
+          if (id === 'd-status' && (el.value === 'accepted' || el.value === 'rejected')) { setOutcome(q, el.value).then(() => toast('Quote archived.')); return; }
+          queueSave(q); refreshRailAmounts(q);
+        });
       });
 
       // live-update the markup explanation as it's typed
@@ -2362,7 +2488,8 @@ window.BromarPages.quotes = {
       setVersionBadge(false);
       const internal = !!previewInternal;
       const visible = (q.sections || []).filter(s => internal ? true : clientVisible(s));
-      const canAccept = q.docType === 'quote';
+      const readOnlyRev = isSuperseded(q);
+      const canAccept = q.docType === 'quote' && !readOnlyRev;
       container.innerHTML = `
         <div class="page-title-wrapper editor-header preview-chrome">
           <button class="btn-secondary" id="back-btn">← Back</button>
@@ -2372,7 +2499,7 @@ window.BromarPages.quotes = {
               <button type="button" class="view-toggle-btn ${internal ? '' : 'active'}" id="view-client">Client view</button>
               <button type="button" class="view-toggle-btn ${internal ? 'active' : ''}" id="view-internal">Internal view</button>
             </div>
-            <button class="btn-secondary" id="edit-from-preview">Edit</button>
+            ${readOnlyRev ? '<span class="row-badge badge-amber">Superseded · read-only</span>' : '<button class="btn-secondary" id="edit-from-preview">Edit</button>'}
             <button class="btn-primary" id="export-from-preview">Export PDF</button>
           </div>
         </div>
@@ -2396,7 +2523,7 @@ window.BromarPages.quotes = {
       const vInternal = document.getElementById('view-internal');
       if (vClient) vClient.addEventListener('click', () => { if (previewInternal) { previewInternal = false; renderPreview(); } });
       if (vInternal) vInternal.addEventListener('click', () => { if (!previewInternal) { previewInternal = true; renderPreview(); } });
-      document.getElementById('edit-from-preview').addEventListener('click', () => openEditor(q.id));
+      document.getElementById('edit-from-preview')?.addEventListener('click', () => openEditor(q.id));
       document.getElementById('export-from-preview').addEventListener('click', () => exportPDF(q));
       document.querySelectorAll('.option-toggle').forEach(cb => {
         cb.addEventListener('change', async () => {
@@ -2409,8 +2536,8 @@ window.BromarPages.quotes = {
         });
       });
       if (canAccept) {
-        document.getElementById('approve-btn').addEventListener('click', async () => { q.status = 'accepted'; await saveQuoteNow(q); toast('Quote accepted.'); rerender(); });
-        document.getElementById('reject-btn').addEventListener('click', async () => { q.status = 'rejected'; await saveQuoteNow(q); toast('Quote declined.'); rerender(); });
+        document.getElementById('approve-btn').addEventListener('click', async () => { await setOutcome(q, 'accepted'); toast('Quote accepted and archived.'); rerender(); });
+        document.getElementById('reject-btn').addEventListener('click', async () => { await setOutcome(q, 'rejected'); toast('Quote declined and archived.'); rerender(); });
       }
     }
     function renderDocumentHeader(q) {
@@ -3003,7 +3130,7 @@ ${q.preparedBy || COMPANY.name}`;
         }
         if (!already) { q.status = 'accepted'; q.acceptedAt = new Date().toISOString(); }
         q.acceptedJobNumber = jobNum;
-        const ok = await saveQuoteNow(q);
+        const ok = (already || q.archivedAt) ? await saveQuoteNow(q) : await archiveGroup(q, 'accepted');
         if (!ok) { toast(createdNew ? `Job ${jobNum} was created but the quote could not be saved. Set the job number on the quote manually.` : 'Could not save — not approved.'); saveBtn.disabled = false; return; }
         close();
         toast(already ? 'Job number updated.' : (createdNew ? `Approved — job ${jobNum} created.` : `Approved — linked to job ${jobNum}.`));
@@ -3519,6 +3646,11 @@ ${q.preparedBy || COMPANY.name}`;
         .pill-green { background: #16a34a; } .pill-amber { background: #f59e0b; } .pill-red { background: #dc2626; }
         .quote-list { display: flex; flex-direction: column; gap: 0.5rem; }
         .empty-state { text-align: center; color: var(--text-secondary); padding: 3rem 1rem; font-size: 0.95rem; }
+        .quote-section-h { margin: 1rem 0 0.5rem; font-size: 0.95rem; }
+        .quote-group { margin-bottom: 0.5rem; }
+        .rev-list { margin: 0.25rem 0 0 1.5rem; display: flex; flex-direction: column; gap: 0.25rem; }
+        .rev-row { display: flex; gap: 1rem; flex-wrap: wrap; align-items: center; padding: 0.5rem 0.75rem; border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; font-size: 0.85rem; }
+        .rev-row:hover { background: var(--bg-secondary); }
         .quote-row { display: grid; grid-template-columns: 6px 1fr auto auto; gap: 1rem; align-items: center; padding: 1rem; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--bg-main); cursor: pointer; transition: all 0.2s ease; }
         .quote-row:hover { background: var(--card-hover); border-color: var(--accent); }
         .row-status { width: 6px; height: 36px; border-radius: 3px; }

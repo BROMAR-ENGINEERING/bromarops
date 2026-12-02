@@ -36,10 +36,10 @@ window.BromarSearch = (() => {
     },
     {
       label: 'Quotes', table: 'quotes',
-      cols: 'id,root_number,version,nickname,site_name,client',
+      cols: 'id,root_number,version,nickname,site_name,client,archived_at',
       fields: ['root_number', 'nickname', 'site_name', 'client'],
       order: ['created_at', false],
-      map: r => ({ title: r.root_number + (r.version > 1 ? ' (v' + r.version + ')' : ''), sub: [r.nickname || r.site_name, r.client].filter(Boolean).join(' · '), href: hashFor('quotes', { id: r.id }) })
+      map: r => ({ title: r.root_number + (r.version > 1 ? ' (v' + r.version + ')' : ''), sub: [r.nickname || r.site_name, r.client, r.archived_at ? 'Archived' : ''].filter(Boolean).join(' · '), href: hashFor('quotes', { id: r.id }) })
     },
     {
       label: 'Clients', table: 'clients',
