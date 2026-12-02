@@ -93,7 +93,7 @@ Tables: `callout_roster`, `cert_types`, `client_access_requests`, `client_sites`
 `vehicle_costs`, `vehicles`.
 
 Views: `v_equipment_compliance`, `swms_approved_current` (Hub). RPC: `create_new_job`.
-Storage buckets: `employee-documents`, `Equipment`, `Templates`, `test-tag-reports`.
+Storage buckets: `employee-documents`, `Equipment`, `purchase-orders` (private), `Templates`, `test-tag-reports`.
 
 ### Tables clearly shared with Bromar Hub (from code comments)
 

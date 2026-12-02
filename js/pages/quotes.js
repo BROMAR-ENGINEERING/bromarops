@@ -1,7 +1,8 @@
 /* ============================================================
    BROMAR OPS — QUOTES PAGE
-   V1.86
+   V1.87
    V1.86: merged with main (quote grouping/archive/priority landing page + PO number on approve)
+   V1.87: optional PO file attachment (purchase-orders bucket) when approving a quote into a job
    V1.85: optional Client PO Number when approving a quote into a new job (saved to job_number_register.po_number)
    Repo path: js/pages/quotes.js
    ============================================================ */
@@ -9,7 +10,7 @@
 window.BromarPages = window.BromarPages || {};
 window.BromarPages.quotes = {
   title: 'Quotes',
-  version: 'V1.86',
+  version: 'V1.87',
 
   render(container) {
     const versionEl = document.getElementById('app-version');
@@ -3081,6 +3082,9 @@ ${q.preparedBy || COMPANY.name}`;
             </div>
             <div class="form-row"><label>Client PO Number <span class="field-hint">(optional)</span></label>
               <input id="acc-po" class="quote-input" placeholder="Leave blank if not given yet" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="form-row"><label>Attach PO <span class="field-hint">(optional — PDF, image or email, max 20 MB)</span></label>
+              <input id="acc-po-file" type="file" class="quote-input" accept="${window.BromarUtils.PO_ACCEPT}">
             </div>`}
           </div>
           <div class="modal-footer">
@@ -3127,7 +3131,7 @@ ${q.preparedBy || COMPANY.name}`;
           const jt = types.find(t => String(t.id) === typeSel.value);
           if (!jt) { toast('Select a job type.'); typeSel.focus(); return; }
           saveBtn.disabled = true; saveBtn.textContent = 'Creating job…';
-          try { jobNum = await createJobRecord(q, jt, dialog.querySelector('#acc-po').value.trim()); createdNew = true; }
+          try { jobNum = await createJobRecord(q, jt, dialog.querySelector('#acc-po').value.trim(), dialog.querySelector('#acc-po-file').files[0]); createdNew = true; }
           catch (err) {
             console.error('create_new_job failed', err);
             toast('Could not create job: ' + (err.message || err)); saveBtn.disabled = false; saveBtn.textContent = 'Approve & Create Job'; return;
@@ -3153,7 +3157,7 @@ ${q.preparedBy || COMPANY.name}`;
 
     /* Create the job via RPC create_new_job, then copy quote details onto the
        register row. Returns the new job number; throws if the RPC fails. */
-    async function createJobRecord(q, jobType, poNumber) {
+    async function createJobRecord(q, jobType, poNumber, poFile) {
       const { client, site } = matchClientSite(q);
       const clientId = client ? client.id : (site ? site.client_id : null);
       const { data: jobNum, error } = await sb().rpc('create_new_job', {
@@ -3174,6 +3178,13 @@ ${q.preparedBy || COMPANY.name}`;
       const reg = () => sb().from('job_number_register');
       const { error: exErr } = await reg().update(extra).eq('job_number', jobNum).select();
       if (exErr) console.warn('Quote detail update failed:', exErr.message);
+      if (poFile) {   // PO upload failure must not undo the job; it can be re-attached on the Jobs page
+        try {
+          const poPatch = await window.BromarUtils.uploadPO(sb(), jobNum, poFile);
+          const { error: poErr } = await reg().update(poPatch).eq('job_number', jobNum).select();
+          if (poErr) throw poErr;
+        } catch (err) { console.warn('PO upload failed:', err); toast(`Job ${jobNum} created, but the PO file did not upload (${err.message || err}). Attach it on the Jobs page.`); }
+      }
       // Optional back-link column (db/migrations/2026-11-24_job_quote_link.sql); ignore if not applied yet.
       const { error: linkErr } = await reg().update({ quote_id: q.id }).eq('job_number', jobNum).select();
       if (linkErr) console.warn('quote_id link not saved (run the quote_id migration):', linkErr.message);

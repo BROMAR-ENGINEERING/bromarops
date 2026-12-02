@@ -109,6 +109,11 @@ Named in the Employees header but **never queried**. Cert images live in storage
 |---|---|---|
 | id | pk | |
 | job_number | text | prefix + 4-digit sequence, e.g. `BM0042`. Joins to `job_sheets.job_number` |
+| po_number | text, null | client PO number (Jobs drawer / Quotes approve) |
+| po_file_path | text, null | key in private bucket `purchase-orders`: `<job_number>/<timestamp>-<filename>` |
+| po_file_name | text, null | original filename |
+| po_uploaded_at | timestamptz, null | |
+| po_uploaded_by | text, null | uploader's `employees.full_name` (email fallback) |
 | prefix | text | BM, BS, BC, BA, BE (matches `job_types.code`) |
 | status | text | `active`, `completed`, `on_hold`, `cancelled` |
 | client_name | text | free text |
@@ -359,6 +364,7 @@ SWMS content JSON (`draft_content` / `swms_revisions.content`): `{ title, scope,
 | `Equipment` | private, signed URL (5 min) | `<equipment_id>/<timestamp>-<sanitised filename>`; path stored in `equipment_records.file_path` | Ops (Equipment) |
 | `Templates` | public | `callout-roster/…`, `public-holidays/…`, `rdo-roster/…`, `suppliers/…` xlsx templates | Ops (Admin) |
 | `test-tag-reports` | unknown | `<sanitised cert_no>.pdf`, upsert on redo; path in `test_tag_reports.pdf_path` | Ops (Test & Tag) |
+| `purchase-orders` | private (signed-in users; PDF, PNG/JPG/WEBP/HEIC, .eml, .msg; 20 MB) | `<job_number>/<timestamp>-<sanitised filename>`; path in `job_number_register.po_file_path`; opened via 60 s signed URL | Ops (Jobs, Quotes) |
 
 # Open questions for whoever has dashboard access
 
