@@ -1,6 +1,7 @@
 /* ============================================================
    BROMAR OPS — QUOTES PAGE
-   V1.88
+   V1.89
+   V1.89: PDF export — "Page X of Y" in footer on every page, small logo in running header
    V1.86: merged with main (quote grouping/archive/priority landing page + PO number on approve)
    V1.88: Costing Summary roll-up into Quote Total (one line each, plus GST / inc GST); navigator groups, colours, quick find, themed scrollbar, full-height sticky
    V1.87: optional PO file attachment (purchase-orders bucket) when approving a quote into a job
@@ -3446,7 +3447,8 @@ ${q.preparedBy || COMPANY.name}`;
      The .sheet table's thead/tfoot are invisible spacers that reserve
      that space on every page, so flowing content can never run
      underneath the footer. */
-  @page { size: A4; margin: 12mm; }
+  @page { size: A4; margin: 12mm;
+          @bottom-right { content: "Page " counter(page) " of " counter(pages); font: 7.5pt 'Outfit', Arial, sans-serif; color: #999; padding-right: 7mm; vertical-align: bottom; } }
 
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; font-family: 'Outfit', -apple-system, "Segoe UI", Arial, sans-serif; color: #1a1a1e; }
@@ -3459,6 +3461,7 @@ ${q.preparedBy || COMPANY.name}`;
   .sheet > tfoot > tr > td { border: 0; padding: 0 7mm; vertical-align: top; }
   .head-space { height: 7mm; }
   .foot-space { height: 12mm; }
+  .run-head { display: none; }
 
   .foot { display: flex; justify-content: space-between; align-items: center;
           border-top: 1px solid #e6e6e6; padding-top: 2.5mm;
@@ -3564,6 +3567,8 @@ ${q.preparedBy || COMPANY.name}`;
     body { background: #fff; padding: 0; }
     .paper { width: auto; min-height: 0; padding: 0; box-shadow: none; }
     .foot { position: fixed; bottom: 0; left: 7mm; right: 7mm; }
+    .run-head { display: flex; justify-content: space-between; align-items: center; position: fixed; top: 0; left: 7mm; right: 7mm; font-size: 7pt; color: #999; }
+    .run-head img { height: 5mm; display: block; }
     .pdf-toolbar { display: none !important; }
   }
 </style></head><body>
@@ -3632,6 +3637,8 @@ ${q.preparedBy || COMPANY.name}`;
 
     </td></tr></tbody>
   </table>
+
+  <div class="run-head"><img src="${escape(logoUrl)}" alt=""><span>${escape(docLabel(q))} ${escape(docNumber)}</span></div>
 
   <div class="foot">
     <span>${escape(footerLeft)}</span>
