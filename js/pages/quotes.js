@@ -1,7 +1,8 @@
 /* ============================================================
    BROMAR OPS — QUOTES PAGE
-   V1.87
+   V1.88
    V1.86: merged with main (quote grouping/archive/priority landing page + PO number on approve)
+   V1.88: Costing Summary roll-up into Quote Total (one line each, plus GST / inc GST); navigator groups, colours, quick find, themed scrollbar, full-height sticky
    V1.87: optional PO file attachment (purchase-orders bucket) when approving a quote into a job
    V1.85: optional Client PO Number when approving a quote into a new job (saved to job_number_register.po_number)
    Repo path: js/pages/quotes.js
@@ -149,6 +150,8 @@ window.BromarPages.quotes = {
     let view = 'dashboard';
     let activeQuoteId = null;
     let activeSectionId = '__details__';
+    let railFilter = '';                 // navigator quick-find text (editor only)
+    const railCollapsed = new Set();     // collapsed Costing Summary group ids (editor only)
     let previewInternal = false;
     let filterStatus = 'all';
     let filterDocType = 'all';
@@ -665,6 +668,29 @@ window.BromarPages.quotes = {
     function optionsGrand(q) {
       return optionSummaries(q).reduce((s, o) => s + summaryTotal(o, q), 0);
     }
+    /* Does this Costing Summary appear as a single line in the Quote
+       Total? On by default; Options never do (they have their own list). */
+    function summaryInTotal(x) {
+      return x.type === 'costingSummary' && !(x.data && x.data.isOption) && !(x.data && x.data.showInTotal === false);
+    }
+    /* Is this section rolled up into a Costing Summary that is itself a
+       Quote Total line? Its money is then counted once, via that line. */
+    function inTotalSummary(q, sectionId) {
+      const o = summaryOf(q, sectionId);
+      return !!(o && summaryInTotal(o));
+    }
+    /* Editor-only colour tags (never rendered on the client quote). */
+    const RAIL_COLORS = ['#ea580c', '#2563eb', '#16a34a', '#9333ea', '#db2777', '#0891b2', '#ca8a04', '#64748b'];
+    function sectionColor(q, sec) {
+      if (sec.color) return sec.color;
+      if (sec.type === 'costingSummary') {
+        const i = (q.sections || []).filter(x => x.type === 'costingSummary').indexOf(sec);
+        return RAIL_COLORS[(i < 0 ? 0 : i) % RAIL_COLORS.length];
+      }
+      const owner = summaryOf(q, sec.id);
+      return owner ? sectionColor(q, owner) : '';
+    }
+    function gstAmount(ex) { return Math.round(ex * 10) / 100; }
     function summaryTotal(sec, q) {
       const sel = (sec.data && sec.data.selectedIds) || [];
       return summaryEligible(q, sec.id)
@@ -754,7 +780,7 @@ window.BromarPages.quotes = {
        'separate' shows the costing as its own line; 'combined' folds
        it into a single combined line; 'off' excludes it. */
     function totalEligible(q, exceptId) {
-      return (q.sections || []).filter(x => x.id !== exceptId && isPricedSection(x) && !inOptionSummary(q, x.id));
+      return (q.sections || []).filter(x => x.id !== exceptId && isPricedSection(x) && !inOptionSummary(q, x.id) && !inTotalSummary(q, x.id));
     }
     function totalPickMode(sec, x) {
       const picks = (sec.data && sec.data.picks) || {};
@@ -763,7 +789,11 @@ window.BromarPages.quotes = {
     function totalRows(sec, q) {
       const eligible = totalEligible(q, sec.id);
       const separate = [], combined = [];
-      eligible.forEach(x => {
+      // One line per Costing Summary (in quote order), interleaved with
+      // any loose costings that are not inside a summary.
+      (q.sections || []).forEach(x => {
+        if (summaryInTotal(x)) { separate.push({ name: x.name, total: summaryTotal(x, q), summary: true }); return; }
+        if (!eligible.includes(x)) return;
         const mode = totalPickMode(sec, x);
         if (mode === 'off') return;
         if (mode === 'combined') combined.push(x);
@@ -792,7 +822,7 @@ window.BromarPages.quotes = {
        with its total. Used in the grand-total block breakdown. */
     function stageLines(q) {
       return (q.sections || [])
-        .filter(x => x.type === 'costingSummary' && x.show !== false && !x.internal)
+        .filter(x => summaryInTotal(x) && x.show !== false && !x.internal)
         .map(x => ({ name: x.name, total: summaryTotal(x, q) }));
     }
 
@@ -1346,10 +1376,11 @@ window.BromarPages.quotes = {
             </div>
             <div class="rail-section">
               <div class="rail-label">Sections (${(q.sections || []).length})</div>
-              <div class="rail-list" id="rail-list">
-                ${(q.sections || []).map((s, i) => railItem(s, i, q, q.sections.length)).join('')}
-                ${(q.sections || []).length === 0 ? '<div class="rail-empty">No sections yet.</div>' : ''}
+              <div class="rail-tools">
+                <input type="search" class="quote-input rail-find" id="rail-find" placeholder="Find a section…" value="${escape(railFilter)}">
+                <button type="button" class="btn-secondary rail-collapse-btn" id="rail-collapse-all" title="Collapse / expand all groups">⇕</button>
               </div>
+              <div class="rail-list" id="rail-list">${railListHtml(q)}</div>
               <button class="btn-secondary add-section-btn" id="add-section-btn">+ Add Section</button>
             </div>
           </aside>
@@ -1362,6 +1393,46 @@ window.BromarPages.quotes = {
       bindEditorChrome(q);
       bindRail(q);
       bindActiveSection(q);
+    }
+    /* Navigator list: each Costing Summary is a collapsible group with its
+       Labour/Material sections nested underneath; everything else follows
+       in quote order. data-idx stays the real array index so drag-reorder,
+       up/down, duplicate and delete behave exactly as before. */
+    function railListHtml(q) {
+      const secs = q.sections || [];
+      if (!secs.length) return '<div class="rail-empty">No sections yet.</div>';
+      const total = secs.length;
+      const f = railFilter.trim().toLowerCase();
+      const matches = s => !f || String(s.name || (SECTION_TYPES[s.type] || {}).name || '').toLowerCase().includes(f);
+      const placed = new Set();
+      const out = [];
+      secs.forEach((s, i) => {
+        if (placed.has(s.id)) return;
+        if (s.type === 'costingSummary') {
+          const kids = secs.map((x, xi) => ({ x, xi }))
+            .filter(o => o.x.id !== s.id && isPricedSection(o.x) && ((s.data && s.data.selectedIds) || []).includes(o.x.id));
+          kids.forEach(o => placed.add(o.x.id));
+          placed.add(s.id);
+          const shownKids = kids.filter(o => matches(o.x));
+          if (f && !matches(s) && !shownKids.length) return;
+          const collapsed = !f && railCollapsed.has(s.id);
+          const sub = fmt(summaryTotal(s, q));
+          out.push(`<div class="rail-group ${collapsed ? 'collapsed' : ''}" data-gid="${s.id}">
+            <div class="rail-group-head">
+              <button type="button" class="rail-caret" data-caret="${s.id}" title="${collapsed ? 'Expand' : 'Collapse'} group" aria-expanded="${!collapsed}">${collapsed ? '▸' : '▾'}</button>
+              <div class="rail-group-main">${railItem(s, i, q, total)}</div>
+            </div>
+            <div class="rail-group-kids">${(f && !matches(s) ? shownKids : kids).map(o => railItem(o.x, o.xi, q, total)).join('')}</div>
+          </div>`);
+          return;
+        }
+        // loose section; members of a summary are emitted with their group
+        const owner = isPricedSection(s) ? summaryOf(q, s.id) : null;
+        if (owner && owner.id !== s.id) return;
+        placed.add(s.id);
+        if (matches(s)) out.push(railItem(s, i, q, total));
+      });
+      return out.join('') || '<div class="rail-empty">No matching sections.</div>';
     }
     function railItem(s, idx, q, total) {
       const meta = SECTION_TYPES[s.type] || {};
@@ -1387,7 +1458,7 @@ window.BromarPages.quotes = {
       }
       if (meta.isOption) flags.push('<span class="rail-flag rail-flag-opt" title="Option">opt</span>');
       return `
-        <div class="rail-tile ${isActive ? 'active' : ''} ${isOrphan ? 'rail-tile-err' : ''}" data-sid="${s.id}" data-idx="${idx}">
+        <div class="rail-tile ${isActive ? 'active' : ''} ${isOrphan ? 'rail-tile-err' : ''}" data-sid="${s.id}" data-idx="${idx}" ${sectionColor(q, s) ? `style="--tag:${sectionColor(q, s)}"` : ''}>
           <span class="drag-grip" title="Drag to reorder">${ICON_GRIP}</span>
           <button class="rail-tile-btn rail-item-section" data-sid="${s.id}">
             <span class="rail-name" title="${escape(s.name || meta.name || 'Section')}">${escape(s.name || meta.name || 'Section')}</span>
@@ -1460,14 +1531,37 @@ window.BromarPages.quotes = {
       const emailBtn = get('email-btn');
       if (emailBtn) emailBtn.addEventListener('click', () => openEmailDialog(q.id));
     }
-    function bindRail(q) {
-      document.querySelectorAll('.rail-item, .rail-tile-btn').forEach(el => {
+    function bindRail(q, listOnly) {
+      const scope = listOnly ? document.getElementById('rail-list') : document;
+      scope.querySelectorAll('.rail-item, .rail-tile-btn').forEach(el => {
         el.addEventListener('click', () => { activeSectionId = el.dataset.sid; renderEditor(); });
+      });
+      const rebuildRail = () => {
+        const list = document.getElementById('rail-list'); if (!list) return;
+        list.innerHTML = railListHtml(q);
+        bindRail(q, true);
+      };
+      scope.querySelectorAll('.rail-caret').forEach(b => b.addEventListener('click', e => {
+        e.stopPropagation();
+        const id = b.dataset.caret;
+        if (railCollapsed.has(id)) railCollapsed.delete(id); else railCollapsed.add(id);
+        rebuildRail();
+      }));
+      const findEl = document.getElementById('rail-find');
+      if (findEl && !listOnly) findEl.addEventListener('input', e => {
+        railFilter = e.target.value;
+        rebuildRail();
+      });
+      const collAll = document.getElementById('rail-collapse-all');
+      if (collAll && !listOnly) collAll.addEventListener('click', () => {
+        const ids = (q.sections || []).filter(x => x.type === 'costingSummary').map(x => x.id);
+        if (ids.every(id => railCollapsed.has(id))) railCollapsed.clear(); else ids.forEach(id => railCollapsed.add(id));
+        rebuildRail();
       });
       enableDragReorder(document.getElementById('rail-list'), '.rail-tile', async (from, to) => {
         if (arrReorder(q.sections, from, to)) { renumberOptions(q); await saveQuoteNow(q); renderEditor(); }
       });
-      document.querySelectorAll('[data-rail]').forEach(el => {
+      scope.querySelectorAll('[data-rail]').forEach(el => {
         el.addEventListener('click', async e => {
           e.stopPropagation();
           const op = el.dataset.rail, id = el.dataset.sid;
@@ -1493,7 +1587,7 @@ window.BromarPages.quotes = {
         });
       });
       const addBtn = document.getElementById('add-section-btn');
-      if (addBtn) addBtn.addEventListener('click', () => openAddSectionDialog(q));
+      if (addBtn && !listOnly) addBtn.addEventListener('click', () => openAddSectionDialog(q));
     }
     function openAddSectionDialog(q) {
       const dialog = document.createElement('div');
@@ -1656,6 +1750,10 @@ window.BromarPages.quotes = {
           <div class="panel-head-left">
             <input id="s-name" class="quote-input section-name-input" value="${escape(sec.name)}" placeholder="Section name">
             <span class="type-pill ${meta.isOption ? 'type-pill-opt' : ''}">${meta.name}</span>
+            <span class="color-pick" title="Colour tag (editor only — never shown to the client)">
+              ${RAIL_COLORS.map(c => `<button type="button" class="color-dot ${sec.color === c ? 'on' : ''}" data-color="${c}" style="background:${c}" aria-label="Colour ${c}"></button>`).join('')}
+              <button type="button" class="color-dot color-auto ${sec.color ? '' : 'on'}" data-color="" title="Automatic">A</button>
+            </span>
           </div>
           <div class="panel-head-right">
             ${meta.internalOnly ? '<span class="hint-inline">Always internal-only</span>'
@@ -1868,10 +1966,9 @@ window.BromarPages.quotes = {
           const eligible = summaryEligible(q, sec.id);
           const sel = d.selectedIds || [];
           return `
-            <p class="hint">Tick the costing sections this summary totals. A section can belong to one summary only. Set each costing's "Client sees" to <em>In costing summary only</em> so the client sees just this breakdown.</p>
+            <p class="hint">Name this summary above (e.g. "Area 1 – MCC Room") — the name shows on the client quote. Tick the Labour / Material sections it combines; they feed this summary and, with "Show in Quote Total" on, the Quote Total shows just this one line (no double counting). A section can belong to one summary only. Set each costing's "Client sees" to <em>In costing summary only</em> to keep its detail hidden from the client.</p>
             <div class="col-bar">
-              <label class="toggle-lbl"><input type="checkbox" id="f-show-total" ${d.showTotal !== false ? 'checked' : ''}><span>Show this summary's total row</span></label>
-              <label class="toggle-lbl"><input type="checkbox" id="f-rollup" ${d.rollup ? 'checked' : ''}><span>Also list as a stage in the grand-total block</span></label>
+              <label class="toggle-lbl"><input type="checkbox" id="f-in-total" ${d.showInTotal !== false ? 'checked' : ''} ${d.isOption ? 'disabled' : ''}><span>Show in Quote Total</span></label>
               <label class="toggle-lbl"><input type="checkbox" id="f-isoption" ${d.isOption ? 'checked' : ''}><span>This is an <strong>Option</strong> (excluded from the quote total)</span></label>
             </div>
             ${eligible.length ? `<div class="summary-pick" id="summary-pick">
@@ -1924,7 +2021,7 @@ window.BromarPages.quotes = {
           const eligible = totalEligible(q, sec.id);
           const rows = totalRows(sec, q);
           return `
-            <p class="hint">Choose how each costing appears in the total. <em>Separate</em> shows its own line, <em>Combined</em> folds it into one "Materials &amp; Labour" line, <em>Off</em> excludes it.</p>
+            <p class="hint">Each Costing Summary set to "Show in Quote Total" appears automatically as one line (name and price). Costings inside those summaries are not listed again. For any other costing, choose how it appears: <em>Separate</em> shows its own line, <em>Combined</em> folds it into one "Materials &amp; Labour" line, <em>Off</em> excludes it.</p>
             <div class="form-row"><label>Top text (optional)</label><textarea class="quote-input quote-textarea" id="f-total-top" rows="2" placeholder="Text above the total…">${escape(d.topText || '')}</textarea></div>
             ${eligible.length ? `<div class="total-pick">
               ${eligible.map(x => {
@@ -1944,7 +2041,9 @@ window.BromarPages.quotes = {
             <div class="form-row" style="max-width:280px"><label>Grand total label</label><input class="quote-input" id="f-total-label" value="${escape(d.grandLabel || 'Total (ex GST)')}"></div>
             <div class="total-preview">
               ${rows.map(r => `<div class="tp-line"><span>${escape(r.name)}</span><strong>${fmt(r.total)}</strong></div>`).join('')}
-              ${d.showGrand !== false ? `<div class="tp-line tp-grand"><span>${escape(d.grandLabel || 'Total (ex GST)')}</span><strong>${fmt(totalGrand(sec, q))}</strong></div>` : ''}
+              ${d.showGrand !== false ? `<div class="tp-line tp-grand"><span>${escape(d.grandLabel || 'Total (ex GST)')}</span><strong>${fmt(totalGrand(sec, q))}</strong></div>
+              <div class="tp-line"><span>GST (10%)</span><strong>${fmt(gstAmount(totalGrand(sec, q)))}</strong></div>
+              <div class="tp-line"><span>Total (inc GST)</span><strong>${fmt(totalGrand(sec, q) + gstAmount(totalGrand(sec, q)))}</strong></div>` : ''}
             </div>
             <label class="toggle-lbl" style="margin:0.4rem 0"><input type="checkbox" id="f-total-stdnote" ${d.useStdNote !== false ? 'checked' : ''}><span>Show the standard note below the total (auto-updates with the quote's validity period)</span></label>
             ${d.useStdNote !== false ? `<div class="std-note-preview">${escape(heldFirmNote(q))}</div>` : ''}
@@ -2116,6 +2215,10 @@ window.BromarPages.quotes = {
         const railName = document.querySelector(`.rail-item-section[data-sid="${sec.id}"] .rail-name`);
         if (railName) railName.textContent = sec.name;
       });
+      document.querySelectorAll('.color-dot').forEach(b => b.addEventListener('click', async () => {
+        if (b.dataset.color) sec.color = b.dataset.color; else delete sec.color;
+        await saveQuoteNow(q); renderEditor();
+      }));
       const showEl = get('s-show');
       if (showEl) showEl.addEventListener('change', async e => { sec.show = e.target.checked; await saveQuoteNow(q); renderEditor(); });
       const intEl = get('s-internal');
@@ -2420,10 +2523,8 @@ window.BromarPages.quotes = {
         get('add-item').addEventListener('click', async () => { d.items.push({ desc: '', amount: 0 }); await saveQuoteNow(q); renderEditor(); });
       }
       if (meta.shape === 'summary') {
-        const st = get('f-show-total');
-        if (st) st.addEventListener('change', e => { d.showTotal = e.target.checked; queueSave(q); });
-        const roll = get('f-rollup');
-        if (roll) roll.addEventListener('change', e => { d.rollup = e.target.checked; queueSave(q); });
+        const inTot = get('f-in-total');
+        if (inTot) inTot.addEventListener('change', async e => { d.showInTotal = e.target.checked; await saveQuoteNow(q); renderEditor(); });
         const isOpt = get('f-isoption');
         if (isOpt) isOpt.addEventListener('change', async e => {
           d.isOption = e.target.checked;
@@ -2692,7 +2793,9 @@ window.BromarPages.quotes = {
           const bottom = d.bottomText ? `<p class="doc-total-text doc-total-text-b">${escape(d.bottomText)}</p>` : '';
           body = `${top}<div class="doc-total-lines">
             ${rows.map(r => `<div class="doc-total-line"><span>${escape(r.name)}</span><strong>${fmt(r.total)}</strong></div>`).join('')}
-            ${d.showGrand !== false ? `<div class="doc-total-line doc-total-grand"><span>${escape((d.grandLabel || 'Total').replace(/\s*\(ex gst\)\s*$/i, ''))} <span class="doc-exgst">ex GST</span></span><strong>${fmt(totalGrand(s, q))}</strong></div>` : ''}
+            ${d.showGrand !== false ? `<div class="doc-total-line doc-total-grand"><span>${escape((d.grandLabel || 'Total').replace(/\s*\(ex gst\)\s*$/i, ''))} <span class="doc-exgst">ex GST</span></span><strong>${fmt(totalGrand(s, q))}</strong></div>
+            <div class="doc-total-line"><span>GST (10%)</span><strong>${fmt(gstAmount(totalGrand(s, q)))}</strong></div>
+            <div class="doc-total-line doc-total-grand" style="border-top:none;margin-top:0;padding-top:2px"><span>Total <span class="doc-exgst">inc GST</span></span><strong>${fmt(totalGrand(s, q) + gstAmount(totalGrand(s, q)))}</strong></div>` : ''}
           </div>${stdNote}${bottom}`;
           break;
         }
@@ -3319,7 +3422,9 @@ ${q.preparedBy || COMPANY.name}`;
             const bottom = d.bottomText ? `<p class="total-text">${escape(d.bottomText)}</p>` : '';
             body = `${top}<div class="total-block quote-total-sec">
               ${rows.map(r => `<div class="stage-row"><span>${escape(r.name)}</span><strong>${fmt(r.total)}</strong></div>`).join('')}
-              ${d.showGrand !== false ? `<div class="grand-total"><span>${escape((d.grandLabel || 'Total').replace(/\s*\(ex gst\)\s*$/i, ''))} <span class="pdf-exgst">ex GST</span></span><strong>${fmt(totalGrand(s, q))}</strong></div>` : ''}
+              ${d.showGrand !== false ? `<div class="grand-total"><span>${escape((d.grandLabel || 'Total').replace(/\s*\(ex gst\)\s*$/i, ''))} <span class="pdf-exgst">ex GST</span></span><strong>${fmt(totalGrand(s, q))}</strong></div>
+              <div class="stage-row"><span>GST (10%)</span><strong>${fmt(gstAmount(totalGrand(s, q)))}</strong></div>
+              <div class="stage-row"><span>Total inc GST</span><strong>${fmt(totalGrand(s, q) + gstAmount(totalGrand(s, q)))}</strong></div>` : ''}
             </div>${stdNote}${bottom}`;
             break;
           }
@@ -3741,7 +3846,24 @@ ${q.preparedBy || COMPANY.name}`;
         .save-indicator.save-error { color: #fff; background: var(--error); opacity: 1; font-weight: 700; }
         [data-theme="dark"] .save-indicator.saved { color: #4ade80; }
         .builder-layout { display: grid; grid-template-columns: 340px 1fr; gap: 1.25rem; align-items: start; }
-        .builder-rail { padding: 1rem; position: sticky; top: calc(var(--header-height) + 1rem); align-self: start; max-height: calc(100vh - var(--header-height) - 2rem); overflow-y: auto; }
+        .builder-rail { padding: 1rem; position: sticky; top: calc(var(--header-height) + 1rem); align-self: start; height: calc(100vh - var(--header-height) - 2rem); overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+        .builder-rail::-webkit-scrollbar { width: 8px; }
+        .builder-rail::-webkit-scrollbar-track { background: transparent; }
+        .builder-rail::-webkit-scrollbar-thumb { background: var(--border); border-radius: 8px; }
+        .builder-rail::-webkit-scrollbar-thumb:hover { background: var(--text-secondary); }
+        .rail-tools { display: flex; gap: 0.4rem; margin-bottom: 0.5rem; }
+        .rail-find { flex: 1; min-width: 0; padding: 0.4rem 0.6rem; font-size: 0.82rem; }
+        .rail-collapse-btn { padding: 0.3rem 0.6rem; }
+        .rail-tile[style*="--tag"] { border-left: 4px solid var(--tag); }
+        .rail-group-head { display: flex; align-items: flex-start; gap: 0.15rem; }
+        .rail-group-main { flex: 1; min-width: 0; }
+        .rail-caret { background: transparent; border: none; color: var(--text-secondary); cursor: pointer; padding: 0.55rem 0.2rem; font-size: 0.9rem; line-height: 1; }
+        .rail-caret:hover { color: var(--accent); }
+        .rail-group-kids { margin-left: 1.1rem; }
+        .rail-group.collapsed .rail-group-kids { display: none; }
+        .color-pick { display: inline-flex; align-items: center; gap: 4px; margin-left: 0.5rem; }
+        .color-dot { width: 16px; height: 16px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; padding: 0; font-size: 0.55rem; color: var(--text-secondary); background: var(--bg-secondary); }
+        .color-dot.on { border-color: var(--text-primary); }
         .builder-main { padding: 1.5rem; min-height: 400px; }
         .rail-section { margin-bottom: 1rem; }
         .rail-label { font-size: 0.7rem; font-weight: 700; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.08em; padding: 0.4rem 0.5rem; }
