@@ -1,6 +1,7 @@
 /* ============================================================
    BROMAR OPS — QUOTES PAGE
-   V1.89
+   V1.90
+   V1.90: PDF export — removed heavy rule above Quote Total rows (was doubling with the thin orange heading line)
    V1.89: PDF export — "Page X of Y" in footer on every page, small logo in running header
    V1.86: merged with main (quote grouping/archive/priority landing page + PO number on approve)
    V1.88: Costing Summary roll-up into Quote Total (one line each, plus GST / inc GST); navigator groups, colours, quick find, themed scrollbar, full-height sticky
@@ -3540,6 +3541,8 @@ ${q.preparedBy || COMPANY.name}`;
 
   /* ── TOTAL ── */
   .total-block { margin-top: 20px; padding-top: 12px; border-top: 2.5px solid #ea580c; break-inside: avoid; page-break-inside: avoid; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  /* Quote Total section: the heading's thin orange rule is the only line — no heavy rule above the rows */
+  .total-block.quote-total-sec { margin-top: 0; padding-top: 0; border-top: none; }
   .stage-row { display: flex; justify-content: space-between; align-items: baseline; gap: 20px; padding: 5px 0; border-bottom: 1px solid #eee; font-size: 10pt; }
   .stage-row span { color: #1a1a1e; font-weight: 600; }
   .stage-row strong { font-family: 'JetBrains Mono', monospace; color: #ea580c; font-weight: 700; white-space: nowrap; }
