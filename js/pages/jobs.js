@@ -1,5 +1,7 @@
 /* ============================================================
-   Jobs — V1.20 — 2026-11-24
+   Jobs — V1.22 — 2026-12-02
+   V1.22: PO file (purchase-orders bucket): attach/replace in the job drawer, "View PO" link in drawer + job overview (signed URL)
+   V1.21: Client PO Number (po_number) shown beside job number on register + overview, editable in the job drawer, searchable
    V1.20: Work Report labour table is now employee rows × day columns (Normal/OT weekdays, OT-only weekends) + total column
    V1.19: register loaded in pages (no 1,000-row cap); clickable "Not in register" badge opens an add-to-register form
    Repo: js/pages/jobs.js
@@ -10,7 +12,7 @@
    ============================================================ */
 window.BromarPages = window.BromarPages || {};
 window.BromarPages.jobs = (() => {
-  const PAGE_VERSION = 'V1.20';
+  const PAGE_VERSION = 'V1.22';
   return {
   title: 'Jobs',
   version: PAGE_VERSION,
@@ -160,6 +162,7 @@ window.BromarPages.jobs = (() => {
           box-shadow:0 2px 6px var(--shadow); cursor:pointer; transition:all 0.15s ease; display:flex; align-items:center; gap:0.85rem; margin-bottom:0.5rem; }
         .job-card:hover { border-color:var(--accent); background:var(--card-hover); }
         .job-card .jn { font-family:'JetBrains Mono',monospace; font-weight:600; font-size:0.9rem; color:var(--accent); min-width:82px; }
+        .job-card .jn .po { font-family:inherit; font-weight:500; font-size:0.7rem; color:var(--text-muted, #888); }
         .job-card .mid { flex:1; min-width:0; }
         .job-card .cli { font-weight:600; font-size:0.9rem; }
         .job-card .site { font-size:0.78rem; color:var(--text-secondary); margin-top:1px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -472,7 +475,7 @@ window.BromarPages.jobs = (() => {
         if (df && cd && cd < df) return false;
         if (dt && cd && cd > dt) return false;
         if (q) {
-          const hay = `${j.job_number} ${j.client_name || ''} ${j.site_name || ''} ${j.site_address || ''} ${j.job_type || ''}`.toLowerCase();
+          const hay = `${j.job_number} ${j.po_number || ''} ${j.client_name || ''} ${j.site_name || ''} ${j.site_address || ''} ${j.job_type || ''}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -490,7 +493,7 @@ window.BromarPages.jobs = (() => {
           : (j.job_type ? `<div class="site">${esc(j.job_type)}</div>` : '');
         return `
           <div class="job-card" data-id="${j.id}">
-            <div class="jn">${esc(j.job_number)}</div>
+            <div class="jn">${esc(j.job_number)}${j.po_number ? `<div class="po">PO ${esc(j.po_number)}${j.po_file_path ? ' 📎' : ''}</div>` : ''}</div>
             <div class="mid">
               <div class="cli">${esc(j.client_name || '—')}${unlinked ? '<span class="unlinked">⚠️ Unlinked</span>' : ''}</div>
               ${siteLine}
@@ -646,7 +649,7 @@ window.BromarPages.jobs = (() => {
         <button class="btn-secondary ov-back" id="ovBack">&larr; All active jobs</button>
         <div class="ov-head">
           <div>
-            <div class="who"><span class="ov-jn">${esc(j.job_number)}</span> — ${esc(j.client_name || '')}${j._missing ? ' <span class="job-card"><button type="button" class="unlinked" id="ovAddReg" title="Add this job to the register">Not in register</button></span>' : ''}</div>
+            <div class="who"><span class="ov-jn">${esc(j.job_number)}</span>${j.po_number ? ' · PO ' + esc(j.po_number) : ''}${j.po_file_path ? ' · <a href="#" id="ovViewPO">View PO</a>' : ''} — ${esc(j.client_name || '')}${j._missing ? ' <span class="job-card"><button type="button" class="unlinked" id="ovAddReg" title="Add this job to the register">Not in register</button></span>' : ''}</div>
             <div class="sub">${j.site_name ? '📍 ' + esc(j.site_name) + ' · ' : ''}${esc(rangeLabel())}</div>
           </div>
         </div>
@@ -673,6 +676,7 @@ window.BromarPages.jobs = (() => {
         }).join('')}</div>`;
 
       $('ovBack').addEventListener('click', () => { ov.jobNo = null; paintOverview(); });
+      if ($('ovViewPO')) $('ovViewPO').addEventListener('click', (e) => { e.preventDefault(); viewPO(j.po_file_path); });
       if ($('ovAddReg')) $('ovAddReg').addEventListener('click', () => openAddToRegister(ov.jobNo));
       $('ovAll').addEventListener('change', function () {
         ov.selected = this.checked ? new Set(list.map(s => s.id)) : new Set(); paintOverview();
@@ -908,6 +912,11 @@ window.BromarPages.jobs = (() => {
       }
     }
 
+    async function viewPO(path) {
+      try { await window.BromarUtils.openPO(sb, path); }
+      catch (err) { toast('Could not open PO: ' + err.message, 6000); }
+    }
+
     /* ══════════════ DRAWER / EDIT ══════════════ */
     function openDrawer(job) {
       editing = job;
@@ -920,9 +929,14 @@ window.BromarPages.jobs = (() => {
       $('drawerBody').innerHTML = `
         <div class="jf-row">
           <div class="jf"><label>Job Number</label><input type="text" value="${esc(job.job_number)}" disabled></div>
+          <div class="jf"><label>Client PO Number</label><input type="text" id="ed_po_number" value="${esc(job.po_number || '')}" placeholder="Optional"></div>
           <div class="jf"><label>Status</label>
             <select id="ed_status">${STATUSES.map(s => `<option value="${s}" ${s === job.status ? 'selected' : ''}>${STATUS_META[s].label}</option>`).join('')}</select></div>
         </div>
+        <div class="jf"><label>PO File <span style="font-weight:400; text-transform:none; letter-spacing:0;">(optional — PDF, image or email, max 20 MB)</span></label>
+          ${job.po_file_path ? `<div class="ac-sub" style="margin-bottom:6px;">📎 ${esc(job.po_file_name || 'PO')}${job.po_uploaded_at ? ' · ' + fmtDate(job.po_uploaded_at) : ''} · <a href="#" id="ed_po_view">View PO</a></div>` : ''}
+          <input type="file" id="ed_po_file" accept="${window.BromarUtils.PO_ACCEPT}">
+          ${job.po_file_path ? '<div class="ac-hint">Choosing a new file replaces the current one when you save.</div>' : ''}</div>
         <div class="jf ac-wrap" id="ed_client_wrap">
           <label>Client <span id="ed_link_chip" class="link-chip ${linked ? 'ok' : 'bad'}">${linked ? '🔗 Linked' : '⚠️ Unlinked'}</span></label>
           <input type="text" id="ed_client_name" value="${esc(job.client_name || '')}" placeholder="Search client / site to link, or type a name…" autocomplete="off">
@@ -990,6 +1004,7 @@ window.BromarPages.jobs = (() => {
         if (this.value) { $('ed_site_name').value = opt.dataset.name || ''; $('ed_site_address').value = opt.dataset.address || ''; }
       });
 
+      if ($('ed_po_view')) $('ed_po_view').addEventListener('click', (e) => { e.preventDefault(); viewPO(job.po_file_path); });
       $('ed_cancel').addEventListener('click', closeDrawer);
       $('ed_save').addEventListener('click', () => saveJob(curClientId, curSiteId));
       $('jobOverlay').classList.add('show');
@@ -1011,13 +1026,15 @@ window.BromarPages.jobs = (() => {
         job_type: val('ed_job_type') || null, work_type: val('ed_work_type') || null,
         site_name: val('ed_site_name') || null, site_address: val('ed_site_address') || null,
         contact_person: val('ed_contact_person') || null, contact_phone: val('ed_contact_phone') || null,
-        contact_role: val('ed_contact_role') || null, notes: val('ed_notes') || null, status: newStatus
+        po_number: val('ed_po_number') || null, contact_role: val('ed_contact_role') || null, notes: val('ed_notes') || null, status: newStatus
       };
       if (newStatus === 'completed' && !editing.completed_at) patch.completed_at = new Date().toISOString();
       if (newStatus !== 'completed') patch.completed_at = null;
 
       const saveBtn = $('ed_save'); saveBtn.disabled = true; saveBtn.textContent = 'Saving…';
       try {
+        const poFile = $('ed_po_file') && $('ed_po_file').files[0];
+        if (poFile) Object.assign(patch, await window.BromarUtils.uploadPO(sb, editing.job_number, poFile));
         const { data, error } = await sb.from('job_number_register').update(patch).eq('id', editing.id).select();
         if (error) throw error;
         if (!data || !data.length) throw new Error('Update wrote 0 rows — anon key likely lacks an UPDATE (RLS) policy on job_number_register.');

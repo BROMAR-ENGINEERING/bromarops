@@ -3,7 +3,8 @@
    V1.01 — added notify(msg, type) + warning toast style
    V1.02 — added fetchAll(buildQuery) to page past Supabase's 1,000-row limit
    V1.03 — added saveState/loadState (per-page UI state in localStorage)
-   V1.04 — showToast and confirmDialog now use the shared .ui-toast / .ui-modal classes
+   V1.04 — added PO_ACCEPT, uploadPO(sb, jobNumber, file), openPO(sb, path) for job purchase-order files
+   V1.05 — showToast and confirmDialog now use the shared .ui-toast / .ui-modal classes
    Exposed as window.BromarUtils.
    Pages should use these helpers rather than reinventing them.
    ============================================================ */
@@ -198,8 +199,37 @@
     return { data: out, error: null };
   }
 
+  /* Job purchase-order files: private bucket 'purchase-orders', path <job_number>/<timestamp>-<filename>.
+     uploadPO returns the job_number_register patch (path, name, time, user); caller saves it.
+     openPO opens the file via a 60-second signed URL. */
+  const PO_ACCEPT = '.pdf,.png,.jpg,.jpeg,.webp,.heic,.eml,.msg,application/pdf,image/*';
+  const PO_MAX_BYTES = 20 * 1024 * 1024;
+  async function uploadPO(sb, jobNumber, file) {
+    if (!file) return null;
+    if (file.size > PO_MAX_BYTES) throw new Error('PO file is over 20 MB.');
+    const path = `${jobNumber}/${Date.now()}-${file.name.replace(/[^A-Za-z0-9._-]+/g, '_')}`;
+    const { error } = await sb.storage.from('purchase-orders').upload(path, file, { contentType: file.type || undefined, upsert: false });
+    if (error) throw error;
+    let who = null;
+    try {
+      const emp = window.BromarAuth && await window.BromarAuth.employee();
+      const u = window.BromarAuth && window.BromarAuth.user();
+      who = (emp && emp.full_name) || (u && u.email) || null;
+    } catch (e) {}
+    return { po_file_path: path, po_file_name: file.name, po_uploaded_at: new Date().toISOString(), po_uploaded_by: who };
+  }
+  async function openPO(sb, path) {
+    const w = window.open('', '_blank');   // open synchronously so popup blockers allow it
+    const { data, error } = await sb.storage.from('purchase-orders').createSignedUrl(path, 60);
+    if (error || !data) { if (w) w.close(); throw error || new Error('Could not open PO'); }
+    if (w) w.location.href = data.signedUrl; else window.location.href = data.signedUrl;
+  }
+
   window.BromarUtils = {
-    version: 'V1.03',
+    version: 'V1.05',
+    PO_ACCEPT,
+    uploadPO,
+    openPO,
     fetchAll,
     saveState,
     loadState,

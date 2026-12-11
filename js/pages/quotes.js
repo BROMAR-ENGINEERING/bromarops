@@ -1,13 +1,19 @@
 /* ============================================================
    BROMAR OPS — QUOTES PAGE
-   V1.83
+   V1.90
+   V1.90: PDF export — removed heavy rule above Quote Total rows (was doubling with the thin orange heading line)
+   V1.89: PDF export — "Page X of Y" in footer on every page, small logo in running header
+   V1.86: merged with main (quote grouping/archive/priority landing page + PO number on approve)
+   V1.88: Costing Summary roll-up into Quote Total (one line each, plus GST / inc GST); navigator groups, colours, quick find, themed scrollbar, full-height sticky
+   V1.87: optional PO file attachment (purchase-orders bucket) when approving a quote into a job
+   V1.85: optional Client PO Number when approving a quote into a new job (saved to job_number_register.po_number)
    Repo path: js/pages/quotes.js
    ============================================================ */
 
 window.BromarPages = window.BromarPages || {};
 window.BromarPages.quotes = {
   title: 'Quotes',
-  version: 'V1.83',
+  version: 'V1.87',
 
   render(container) {
     const versionEl = document.getElementById('app-version');
@@ -146,10 +152,15 @@ window.BromarPages.quotes = {
     let view = 'dashboard';
     let activeQuoteId = null;
     let activeSectionId = '__details__';
+    let railFilter = '';                 // navigator quick-find text (editor only)
+    const railCollapsed = new Set();     // collapsed Costing Summary group ids (editor only)
     let previewInternal = false;
     let filterStatus = 'all';
     let filterDocType = 'all';
     let searchTerm = '';
+    let listTab = 'active';          // 'active' | 'archive'
+    let filterClient = 'all', filterPrep = 'all';
+    const expandedRoots = new Set();
     let saveTimer = null;
     let pendingSaves = new Map();
 
@@ -177,6 +188,9 @@ window.BromarPages.quotes = {
         acceptedJobNumber: r.accepted_job_number || '',
         acceptedAt: r.accepted_at || null,
         editedAfterPublish: !!r.edited_after_publish,
+        archivedAt: r.archived_at || null,
+        archivedBy: r.archived_by || '',
+        archiveReason: r.archive_reason || '',
         reviewStatus: r.review_status || '',
         reviewRequestedBy: r.review_requested_by || '',
         reviewedBy: r.reviewed_by || '',
@@ -225,6 +239,9 @@ window.BromarPages.quotes = {
           reviewed_at: q.reviewedAt || null,
           review_note: q.reviewNote || null
         }),
+        archived_at: q.archivedAt || null,
+        archived_by: q.archivedBy || null,
+        archive_reason: q.archiveReason || null,
         sections: q.sections || [],
         converted_to_quote_id: q.convertedToQuoteId || null,
         converted_to_quote_number: q.convertedToQuoteNumber || null,
@@ -504,7 +521,9 @@ window.BromarPages.quotes = {
     }
     /* Display number for a revision. Legacy numbers ending in "Q<n>"
        bump the Q number (BE5685 Q1 → BE5685 Q2 for the 2nd version);
-       everything else appends -R<n>. version 1 is the original. */
+       other legacy numbers (e.g. BE5841) are treated as Q1, so the 2nd
+       version becomes "BE5841 Q2". Only system BQ###### numbers keep
+       the -R<n> suffix. version 1 is the original. */
     function displayNumber(q) {
       if (q.version <= 1) return q.rootNumber;
       const m = /^(.*\bQ)(\d+)\s*$/i.exec(q.rootNumber || '');
@@ -512,7 +531,11 @@ window.BromarPages.quotes = {
         const base = parseInt(m[2], 10);
         return `${m[1]}${base + (q.version - 1)}`;
       }
-      return `${q.rootNumber}-R${q.version - 1}`;
+      const root = q.rootNumber || '';
+      if (root && !new RegExp('^' + QUOTE_PREFIX + '\\d+$', 'i').test(root.trim())) {
+        return `${root} Q${q.version}`;
+      }
+      return `${root}-R${q.version - 1}`;
     }
     function docLabel(q) { return q.docType === 'estimate' ? 'Estimate' : 'Quote'; }
     function fmt(n) { return '$' + (Number(n) || 0).toLocaleString('en-AU', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
@@ -647,6 +670,29 @@ window.BromarPages.quotes = {
     function optionsGrand(q) {
       return optionSummaries(q).reduce((s, o) => s + summaryTotal(o, q), 0);
     }
+    /* Does this Costing Summary appear as a single line in the Quote
+       Total? On by default; Options never do (they have their own list). */
+    function summaryInTotal(x) {
+      return x.type === 'costingSummary' && !(x.data && x.data.isOption) && !(x.data && x.data.showInTotal === false);
+    }
+    /* Is this section rolled up into a Costing Summary that is itself a
+       Quote Total line? Its money is then counted once, via that line. */
+    function inTotalSummary(q, sectionId) {
+      const o = summaryOf(q, sectionId);
+      return !!(o && summaryInTotal(o));
+    }
+    /* Editor-only colour tags (never rendered on the client quote). */
+    const RAIL_COLORS = ['#ea580c', '#2563eb', '#16a34a', '#9333ea', '#db2777', '#0891b2', '#ca8a04', '#64748b'];
+    function sectionColor(q, sec) {
+      if (sec.color) return sec.color;
+      if (sec.type === 'costingSummary') {
+        const i = (q.sections || []).filter(x => x.type === 'costingSummary').indexOf(sec);
+        return RAIL_COLORS[(i < 0 ? 0 : i) % RAIL_COLORS.length];
+      }
+      const owner = summaryOf(q, sec.id);
+      return owner ? sectionColor(q, owner) : '';
+    }
+    function gstAmount(ex) { return Math.round(ex * 10) / 100; }
     function summaryTotal(sec, q) {
       const sel = (sec.data && sec.data.selectedIds) || [];
       return summaryEligible(q, sec.id)
@@ -736,7 +782,7 @@ window.BromarPages.quotes = {
        'separate' shows the costing as its own line; 'combined' folds
        it into a single combined line; 'off' excludes it. */
     function totalEligible(q, exceptId) {
-      return (q.sections || []).filter(x => x.id !== exceptId && isPricedSection(x) && !inOptionSummary(q, x.id));
+      return (q.sections || []).filter(x => x.id !== exceptId && isPricedSection(x) && !inOptionSummary(q, x.id) && !inTotalSummary(q, x.id));
     }
     function totalPickMode(sec, x) {
       const picks = (sec.data && sec.data.picks) || {};
@@ -745,7 +791,11 @@ window.BromarPages.quotes = {
     function totalRows(sec, q) {
       const eligible = totalEligible(q, sec.id);
       const separate = [], combined = [];
-      eligible.forEach(x => {
+      // One line per Costing Summary (in quote order), interleaved with
+      // any loose costings that are not inside a summary.
+      (q.sections || []).forEach(x => {
+        if (summaryInTotal(x)) { separate.push({ name: x.name, total: summaryTotal(x, q), summary: true }); return; }
+        if (!eligible.includes(x)) return;
         const mode = totalPickMode(sec, x);
         if (mode === 'off') return;
         if (mode === 'combined') combined.push(x);
@@ -774,7 +824,7 @@ window.BromarPages.quotes = {
        with its total. Used in the grand-total block breakdown. */
     function stageLines(q) {
       return (q.sections || [])
-        .filter(x => x.type === 'costingSummary' && x.show !== false && !x.internal)
+        .filter(x => summaryInTotal(x) && x.show !== false && !x.internal)
         .map(x => ({ name: x.name, total: summaryTotal(x, q) }));
     }
 
@@ -844,18 +894,17 @@ window.BromarPages.quotes = {
     function renderDashboard() {
       setVersionBadge(true);
       const counts = { accepted: 0, pending: 0, inProgress: 0, rejected: 0 };
-      quotes.forEach(q => { counts[effectiveStatus(q)]++; });
-      const filtered = filterQuotes();
+      groupList().forEach(g => { if (!!g.latest.archivedAt === (listTab === 'archive')) counts[effectiveStatus(g.latest)]++; });
       container.innerHTML = `
         <div class="page-title-wrapper">
           <h1>Quotes &amp; Estimates</h1>
-          <p class="subtitle">Quote tracking dashboard and traffic-light overview</p>
+          <p class="subtitle">${listTab === 'archive' ? 'Archived quotes' : 'What needs attention'}</p>
         </div>
         <div class="quote-stats">
           ${statCard('accepted', 'Accepted', counts.accepted, 'green')}
           ${statCard('pending', 'Pending', counts.pending, 'amber')}
           ${statCard('inProgress', 'In Progress', counts.inProgress, 'red')}
-          ${statCard('all', 'All Documents', quotes.length, 'neutral')}
+          ${statCard('all', listTab === 'archive' ? 'Archived' : 'All Open', counts.accepted + counts.pending + counts.inProgress + counts.rejected, 'neutral')}
         </div>
         <div class="card">
           <div class="quote-toolbar">
@@ -865,6 +914,12 @@ window.BromarPages.quotes = {
             <div class="filter-pills">
               ${pill('all','All Statuses')} ${pill('accepted','Accepted','green')} ${pill('pending','Pending','amber')} ${pill('inProgress','In Progress','red')}
             </div>
+            <div class="filter-pills">
+              <button class="filter-pill ${listTab === 'active' ? 'active' : ''}" data-tab="active">Active</button>
+              <button class="filter-pill ${listTab === 'archive' ? 'active' : ''}" data-tab="archive">Archive</button>
+            </div>
+            <select id="f-client" class="quote-input" style="width:auto"><option value="all">All clients</option>${[...new Set(quotes.map(x => x.client).filter(Boolean))].sort().map(c => `<option ${filterClient === c ? 'selected' : ''}>${escape(c)}</option>`).join('')}</select>
+            <select id="f-prep" class="quote-input" style="width:auto"><option value="all">All prepared by</option>${[...new Set(quotes.map(x => x.preparedBy || 'Unassigned'))].sort().map(c => `<option ${filterPrep === c ? 'selected' : ''}>${escape(c)}</option>`).join('')}</select>
             <div class="filter-pills doc-filter">
               ${docPill('all','All')} ${docPill('quote','Quotes')} ${docPill('estimate','Estimates')}
             </div>
@@ -875,10 +930,13 @@ window.BromarPages.quotes = {
             </div>
           </div>
           <div class="quote-list">
-            ${filtered.length === 0 ? '<div class="empty-state">No documents match your filters.</div>' : filtered.map(quoteRow).join('')}
+            ${listHtml()}
           </div>
         </div>
       `;
+      document.querySelectorAll('[data-tab]').forEach(el => el.addEventListener('click', () => { listTab = el.dataset.tab; filterStatus = 'all'; rerender(); }));
+      document.getElementById('f-client').addEventListener('change', e => { filterClient = e.target.value; rerender(); });
+      document.getElementById('f-prep').addEventListener('change', e => { filterPrep = e.target.value; rerender(); });
       document.getElementById('new-quote-btn').addEventListener('click', () => openNewQuoteDialog('quote'));
       document.getElementById('new-estimate-btn').addEventListener('click', () => openNewQuoteDialog('estimate'));
       document.getElementById('quote-settings-btn').addEventListener('click', openSettingsDialog);
@@ -887,6 +945,98 @@ window.BromarPages.quotes = {
       document.querySelectorAll('[data-pill-status]').forEach(el => el.addEventListener('click', () => { filterStatus = el.dataset.pillStatus; rerender(); }));
       document.querySelectorAll('[data-pill-doc]').forEach(el => el.addEventListener('click', () => { filterDocType = el.dataset.pillDoc; rerender(); }));
       bindRowActions();
+    }
+
+    /* ── GROUPING / ARCHIVE ── */
+    function revisionsOf(root) { return quotes.filter(x => x.rootNumber === root).sort((a, b) => b.version - a.version); }
+    function latestOf(q) { return revisionsOf(q.rootNumber)[0] || q; }
+    function isSuperseded(q) { return latestOf(q).id !== q.id; }
+    function groupList() {
+      const map = new Map();
+      quotes.forEach(q => { if (!map.has(q.rootNumber)) map.set(q.rootNumber, []); map.get(q.rootNumber).push(q); });
+      return [...map.values()].map(revs => { revs.sort((a, b) => b.version - a.version); return { latest: revs[0], revs }; });
+    }
+    async function archiveGroup(q, reason) {
+      let by = '';
+      try { const e = await window.BromarAuth?.employee?.(); by = (e && (e.name || e.full_name)) || window.BromarAuth?.user?.()?.email || ''; } catch (_) {}
+      const now = new Date().toISOString(), lat = latestOf(q);
+      const revs = revisionsOf(q.rootNumber);
+      revs.forEach(r => { r.archivedAt = now; r.archivedBy = by; r.archiveReason = r.id === lat.id ? reason : 'superseded'; });
+      const res = await Promise.all(revs.map(saveQuoteNow));
+      return res.every(Boolean);
+    }
+    async function unarchiveGroup(root) {
+      const revs = revisionsOf(root);
+      revs.forEach(r => { r.archivedAt = null; r.archivedBy = ''; r.archiveReason = ''; });
+      return (await Promise.all(revs.map(saveQuoteNow))).every(Boolean);
+    }
+    async function setOutcome(q, status) {
+      q.status = status;
+      if (status === 'accepted') q.acceptedAt = q.acceptedAt || new Date().toISOString();
+      const ok = await archiveGroup(q, status);
+      if (!ok) toast('Could not archive the quote group.');
+      return ok;
+    }
+    function validUntil(q) {
+      const d = new Date(q.publishedAt || q.createdAt); if (isNaN(d)) return null;
+      d.setDate(d.getDate() + (q.validDays || 30)); return d;
+    }
+    /* null | 'expired' | 'soon' (within 7 days of expiry) */
+    function expiryFlag(q) {
+      const d = validUntil(q); if (!d) return null;
+      const days = (d - new Date()) / 86400000;
+      return days < 0 ? 'expired' : (days <= 7 ? 'soon' : null);
+    }
+    function needsAction(q) {
+      return q.status === 'draft' || q.status === 'allocated' || !!q.editedAfterPublish
+        || q.reviewStatus === 'in_review' || q.reviewStatus === 'changes';
+    }
+    function groupRow(g) {
+      const q = g.latest, n = g.revs.length, open = expandedRoots.has(q.rootNumber);
+      const flag = (!q.archivedAt && q.status === 'sent') ? expiryFlag(q) : null;
+      const arch = q.archivedAt
+        ? `<span class="row-badge badge-amber" title="${escape(q.archivedBy || '')}">Archived${q.archiveReason ? ' · ' + escape(q.archiveReason) : ''}</span>` : '';
+      const flagHtml = flag ? `<span class="row-badge badge-${flag === 'expired' ? 'red' : 'amber'}">${flag === 'expired' ? 'Expired' : 'Expiring soon'}</span>` : '';
+      const revBadge = `<span class="row-badge badge-est">Rev ${q.version}</span>${n > 1 ? `<span class="row-badge badge-convert">${n} revisions</span>` : ''}`;
+      let html = quoteRow(q, { extra: revBadge + arch + flagHtml, group: n > 1 });
+      if (n > 1 && open) {
+        html += `<div class="rev-list">${g.revs.map(r => `
+          <div class="rev-row" data-rev-id="${r.id}">
+            <span>${escape(displayNumber(r))}</span><span>v${r.version}</span><span>${escape(statusLabel(r))}</span>
+            <span>${formatDate(r.publishedAt || r.createdAt)}</span><span>${escape(r.preparedBy || 'Unassigned')}</span>
+            ${r.id !== q.id ? '<span class="row-badge badge-amber">Superseded · read-only</span>' : '<span class="row-badge badge-green">Latest</span>'}
+          </div>`).join('')}</div>`;
+      }
+      return `<div class="quote-group">${html}</div>`;
+    }
+    function matchesCommon(q) {
+      const term = searchTerm.toLowerCase();
+      const hay = g => g.revs.some(r => displayNumber(r).toLowerCase().includes(term) || (r.rootNumber || '').toLowerCase().includes(term));
+      return { term, hay };
+    }
+    function visibleGroups() {
+      const { term, hay } = matchesCommon();
+      return groupList().filter(g => {
+        const q = g.latest;
+        if (!!q.archivedAt !== (listTab === 'archive')) return false;
+        if (filterDocType !== 'all' && q.docType !== filterDocType) return false;
+        if (filterClient !== 'all' && q.client !== filterClient) return false;
+        if (filterPrep !== 'all' && (q.preparedBy || 'Unassigned') !== filterPrep) return false;
+        if (filterStatus !== 'all' && effectiveStatus(q) !== filterStatus) return false;
+        return !term || hay(g) || q.client.toLowerCase().includes(term) || (q.siteName || '').toLowerCase().includes(term) || (q.nickname || '').toLowerCase().includes(term);
+      });
+    }
+    function listHtml() {
+      const gs = visibleGroups();
+      if (!gs.length) return '<div class="empty-state">No documents match your filters.</div>';
+      const byNew = (a, b) => (b.latest.createdAt || '').localeCompare(a.latest.createdAt || '');
+      if (listTab === 'archive') return gs.sort((a, b) => (b.latest.archivedAt || '').localeCompare(a.latest.archivedAt || '')).map(groupRow).join('');
+      const act = gs.filter(g => needsAction(g.latest)).sort(byNew);
+      const wait = gs.filter(g => !needsAction(g.latest) && g.latest.status === 'sent')
+        .sort((a, b) => (a.latest.publishedAt || a.latest.createdAt || '').localeCompare(b.latest.publishedAt || b.latest.createdAt || ''));
+      const rest = gs.filter(g => !act.includes(g) && !wait.includes(g)).sort(byNew);
+      const sec = (t, arr) => arr.length ? `<h3 class="quote-section-h">${t} <span class="row-badge badge-convert">${arr.length}</span></h3>${arr.map(groupRow).join('')}` : '';
+      return sec('Needs action', act) + sec('Awaiting client response', wait) + sec('Everything else open', rest);
     }
     function filterQuotes() {
       return quotes.filter(q => {
@@ -911,13 +1061,24 @@ window.BromarPages.quotes = {
           else if (action === 'convert') openAcceptDialog(id);
           else if (action === 'accept') openAcceptDialog(id);
           else if (action === 'delete') deleteQuote(id);
+          else if (action === 'archive') archiveGroup(quotes.find(x => x.id === id), 'other').then(() => rerender());
+          else if (action === 'unarchive') unarchiveGroup(quotes.find(x => x.id === id).rootNumber).then(() => rerender());
           else if (action === 'email') openEmailDialog(id);
         });
       });
       document.querySelectorAll('.quote-row').forEach(el => el.addEventListener('click', () => {
         const q = quotes.find(x => x.id === el.dataset.id);
+        if (q && el.dataset.group) {
+          if (expandedRoots.has(q.rootNumber)) expandedRoots.delete(q.rootNumber); else expandedRoots.add(q.rootNumber);
+          rerenderListOnly(); return;
+        }
         if (q && q.publishedAt) openPreview(el.dataset.id);
         else openEditor(el.dataset.id);
+      }));
+      document.querySelectorAll('.rev-row').forEach(el => el.addEventListener('click', () => {
+        const q = quotes.find(x => x.id === el.dataset.revId); if (!q) return;
+        if (isSuperseded(q) || q.archivedAt) openPreview(q.id);
+        else if (q.publishedAt) openPreview(q.id); else openEditor(q.id);
       }));
     }
     function statCard(s, label, count, color) {
@@ -929,13 +1090,13 @@ window.BromarPages.quotes = {
     function docPill(s, label) {
       return `<button class="filter-pill ${filterDocType === s ? 'active' : ''}" data-pill-doc="${s}">${label}</button>`;
     }
-    function quoteRow(q) {
+    function quoteRow(q, opt = {}) {
       const eff = effectiveStatus(q), color = statusColor(eff);
       const isPublished = !!q.publishedAt;
       const isEstimate = q.docType === 'estimate';
       const convertedBadge = q.convertedToQuoteId ? `<span class="row-badge badge-convert">→ ${escape(q.convertedToQuoteNumber)}</span>` : '';
       return `
-        <div class="quote-row" data-id="${q.id}">
+        <div class="quote-row" data-id="${q.id}" ${opt.group ? 'data-group="1"' : ''}>
           <div class="row-status stat-${color}"></div>
           <div class="row-main">
             <div class="row-top">
@@ -948,6 +1109,7 @@ window.BromarPages.quotes = {
               ${!isPublished && q.reviewStatus === 'approved' ? '<span class="row-badge badge-approved">Reviewed</span>' : ''}
               <span class="row-badge badge-${color}">${statusLabel(q)}</span>
               ${convertedBadge}
+              ${opt.extra || ''}
             </div>
             <div class="row-title">${escape(q.siteName || q.client || 'Untitled')}</div>
             <div class="row-meta">
@@ -966,14 +1128,14 @@ window.BromarPages.quotes = {
             ${isEstimate ? `<button class="icon-btn" data-action="convertEstimate" data-id="${q.id}" title="Convert to Quote">${ICON_CONVERT}</button>` : `<button class="icon-btn" data-action="newVersion" data-id="${q.id}" title="New revision">${ICON_COPY}</button>`}
             ${isPublished && q.docType === 'quote' && q.status !== 'accepted' && q.status !== 'converted' ? `<button class="icon-btn icon-accept" data-action="accept" data-id="${q.id}" title="Approve &amp; create job">${ICON_CHECK}</button>` : ''}
             ${q.status === 'accepted' && isPublished && q.docType === 'quote' ? `<button class="icon-btn icon-accept" data-action="accept" data-id="${q.id}" title="Edit job number">${ICON_CHECK}</button>` : ''}
+            <button class="icon-btn" data-action="${q.archivedAt ? 'unarchive' : 'archive'}" data-id="${q.id}" title="${q.archivedAt ? 'Unarchive' : 'Archive'}">${q.archivedAt ? '↩' : '▣'}</button>
             <button class="icon-btn icon-danger" data-action="delete" data-id="${q.id}" title="Delete">${ICON_TRASH}</button>
           </div>
         </div>`;
     }
     function rerenderListOnly() {
       const list = document.querySelector('.quote-list'); if (!list) return;
-      const filtered = filterQuotes();
-      list.innerHTML = filtered.length === 0 ? '<div class="empty-state">No documents match your filters.</div>' : filtered.map(quoteRow).join('');
+      list.innerHTML = listHtml();
       bindRowActions();
     }
 
@@ -1130,6 +1292,7 @@ window.BromarPages.quotes = {
     const editUnlocked = new Set();
     function openEditor(id) {
       const q = quotes.find(x => x.id === id);
+      if (q && isSuperseded(q)) { toast('Earlier revision — read-only.'); openPreview(id); return; }
       // Published/accepted docs open read-only until the user chooses.
       if (q && q.publishedAt && !editUnlocked.has(id)) {
         openPublishedEditPrompt(q);
@@ -1215,10 +1378,11 @@ window.BromarPages.quotes = {
             </div>
             <div class="rail-section">
               <div class="rail-label">Sections (${(q.sections || []).length})</div>
-              <div class="rail-list" id="rail-list">
-                ${(q.sections || []).map((s, i) => railItem(s, i, q, q.sections.length)).join('')}
-                ${(q.sections || []).length === 0 ? '<div class="rail-empty">No sections yet.</div>' : ''}
+              <div class="rail-tools">
+                <input type="search" class="quote-input rail-find" id="rail-find" placeholder="Find a section…" value="${escape(railFilter)}">
+                <button type="button" class="btn-secondary rail-collapse-btn" id="rail-collapse-all" title="Collapse / expand all groups">⇕</button>
               </div>
+              <div class="rail-list" id="rail-list">${railListHtml(q)}</div>
               <button class="btn-secondary add-section-btn" id="add-section-btn">+ Add Section</button>
             </div>
           </aside>
@@ -1231,6 +1395,46 @@ window.BromarPages.quotes = {
       bindEditorChrome(q);
       bindRail(q);
       bindActiveSection(q);
+    }
+    /* Navigator list: each Costing Summary is a collapsible group with its
+       Labour/Material sections nested underneath; everything else follows
+       in quote order. data-idx stays the real array index so drag-reorder,
+       up/down, duplicate and delete behave exactly as before. */
+    function railListHtml(q) {
+      const secs = q.sections || [];
+      if (!secs.length) return '<div class="rail-empty">No sections yet.</div>';
+      const total = secs.length;
+      const f = railFilter.trim().toLowerCase();
+      const matches = s => !f || String(s.name || (SECTION_TYPES[s.type] || {}).name || '').toLowerCase().includes(f);
+      const placed = new Set();
+      const out = [];
+      secs.forEach((s, i) => {
+        if (placed.has(s.id)) return;
+        if (s.type === 'costingSummary') {
+          const kids = secs.map((x, xi) => ({ x, xi }))
+            .filter(o => o.x.id !== s.id && isPricedSection(o.x) && ((s.data && s.data.selectedIds) || []).includes(o.x.id));
+          kids.forEach(o => placed.add(o.x.id));
+          placed.add(s.id);
+          const shownKids = kids.filter(o => matches(o.x));
+          if (f && !matches(s) && !shownKids.length) return;
+          const collapsed = !f && railCollapsed.has(s.id);
+          const sub = fmt(summaryTotal(s, q));
+          out.push(`<div class="rail-group ${collapsed ? 'collapsed' : ''}" data-gid="${s.id}">
+            <div class="rail-group-head">
+              <button type="button" class="rail-caret" data-caret="${s.id}" title="${collapsed ? 'Expand' : 'Collapse'} group" aria-expanded="${!collapsed}">${collapsed ? '▸' : '▾'}</button>
+              <div class="rail-group-main">${railItem(s, i, q, total)}</div>
+            </div>
+            <div class="rail-group-kids">${(f && !matches(s) ? shownKids : kids).map(o => railItem(o.x, o.xi, q, total)).join('')}</div>
+          </div>`);
+          return;
+        }
+        // loose section; members of a summary are emitted with their group
+        const owner = isPricedSection(s) ? summaryOf(q, s.id) : null;
+        if (owner && owner.id !== s.id) return;
+        placed.add(s.id);
+        if (matches(s)) out.push(railItem(s, i, q, total));
+      });
+      return out.join('') || '<div class="rail-empty">No matching sections.</div>';
     }
     function railItem(s, idx, q, total) {
       const meta = SECTION_TYPES[s.type] || {};
@@ -1256,7 +1460,7 @@ window.BromarPages.quotes = {
       }
       if (meta.isOption) flags.push('<span class="rail-flag rail-flag-opt" title="Option">opt</span>');
       return `
-        <div class="rail-tile ${isActive ? 'active' : ''} ${isOrphan ? 'rail-tile-err' : ''}" data-sid="${s.id}" data-idx="${idx}">
+        <div class="rail-tile ${isActive ? 'active' : ''} ${isOrphan ? 'rail-tile-err' : ''}" data-sid="${s.id}" data-idx="${idx}" ${sectionColor(q, s) ? `style="--tag:${sectionColor(q, s)}"` : ''}>
           <span class="drag-grip" title="Drag to reorder">${ICON_GRIP}</span>
           <button class="rail-tile-btn rail-item-section" data-sid="${s.id}">
             <span class="rail-name" title="${escape(s.name || meta.name || 'Section')}">${escape(s.name || meta.name || 'Section')}</span>
@@ -1329,14 +1533,37 @@ window.BromarPages.quotes = {
       const emailBtn = get('email-btn');
       if (emailBtn) emailBtn.addEventListener('click', () => openEmailDialog(q.id));
     }
-    function bindRail(q) {
-      document.querySelectorAll('.rail-item, .rail-tile-btn').forEach(el => {
+    function bindRail(q, listOnly) {
+      const scope = listOnly ? document.getElementById('rail-list') : document;
+      scope.querySelectorAll('.rail-item, .rail-tile-btn').forEach(el => {
         el.addEventListener('click', () => { activeSectionId = el.dataset.sid; renderEditor(); });
+      });
+      const rebuildRail = () => {
+        const list = document.getElementById('rail-list'); if (!list) return;
+        list.innerHTML = railListHtml(q);
+        bindRail(q, true);
+      };
+      scope.querySelectorAll('.rail-caret').forEach(b => b.addEventListener('click', e => {
+        e.stopPropagation();
+        const id = b.dataset.caret;
+        if (railCollapsed.has(id)) railCollapsed.delete(id); else railCollapsed.add(id);
+        rebuildRail();
+      }));
+      const findEl = document.getElementById('rail-find');
+      if (findEl && !listOnly) findEl.addEventListener('input', e => {
+        railFilter = e.target.value;
+        rebuildRail();
+      });
+      const collAll = document.getElementById('rail-collapse-all');
+      if (collAll && !listOnly) collAll.addEventListener('click', () => {
+        const ids = (q.sections || []).filter(x => x.type === 'costingSummary').map(x => x.id);
+        if (ids.every(id => railCollapsed.has(id))) railCollapsed.clear(); else ids.forEach(id => railCollapsed.add(id));
+        rebuildRail();
       });
       enableDragReorder(document.getElementById('rail-list'), '.rail-tile', async (from, to) => {
         if (arrReorder(q.sections, from, to)) { renumberOptions(q); await saveQuoteNow(q); renderEditor(); }
       });
-      document.querySelectorAll('[data-rail]').forEach(el => {
+      scope.querySelectorAll('[data-rail]').forEach(el => {
         el.addEventListener('click', async e => {
           e.stopPropagation();
           const op = el.dataset.rail, id = el.dataset.sid;
@@ -1362,7 +1589,7 @@ window.BromarPages.quotes = {
         });
       });
       const addBtn = document.getElementById('add-section-btn');
-      if (addBtn) addBtn.addEventListener('click', () => openAddSectionDialog(q));
+      if (addBtn && !listOnly) addBtn.addEventListener('click', () => openAddSectionDialog(q));
     }
     function openAddSectionDialog(q) {
       const dialog = document.createElement('div');
@@ -1525,6 +1752,10 @@ window.BromarPages.quotes = {
           <div class="panel-head-left">
             <input id="s-name" class="quote-input section-name-input" value="${escape(sec.name)}" placeholder="Section name">
             <span class="type-pill ${meta.isOption ? 'type-pill-opt' : ''}">${meta.name}</span>
+            <span class="color-pick" title="Colour tag (editor only — never shown to the client)">
+              ${RAIL_COLORS.map(c => `<button type="button" class="color-dot ${sec.color === c ? 'on' : ''}" data-color="${c}" style="background:${c}" aria-label="Colour ${c}"></button>`).join('')}
+              <button type="button" class="color-dot color-auto ${sec.color ? '' : 'on'}" data-color="" title="Automatic">A</button>
+            </span>
           </div>
           <div class="panel-head-right">
             ${meta.internalOnly ? '<span class="hint-inline">Always internal-only</span>'
@@ -1737,10 +1968,9 @@ window.BromarPages.quotes = {
           const eligible = summaryEligible(q, sec.id);
           const sel = d.selectedIds || [];
           return `
-            <p class="hint">Tick the costing sections this summary totals. A section can belong to one summary only. Set each costing's "Client sees" to <em>In costing summary only</em> so the client sees just this breakdown.</p>
+            <p class="hint">Name this summary above (e.g. "Area 1 – MCC Room") — the name shows on the client quote. Tick the Labour / Material sections it combines; they feed this summary and, with "Show in Quote Total" on, the Quote Total shows just this one line (no double counting). A section can belong to one summary only. Set each costing's "Client sees" to <em>In costing summary only</em> to keep its detail hidden from the client.</p>
             <div class="col-bar">
-              <label class="toggle-lbl"><input type="checkbox" id="f-show-total" ${d.showTotal !== false ? 'checked' : ''}><span>Show this summary's total row</span></label>
-              <label class="toggle-lbl"><input type="checkbox" id="f-rollup" ${d.rollup ? 'checked' : ''}><span>Also list as a stage in the grand-total block</span></label>
+              <label class="toggle-lbl"><input type="checkbox" id="f-in-total" ${d.showInTotal !== false ? 'checked' : ''} ${d.isOption ? 'disabled' : ''}><span>Show in Quote Total</span></label>
               <label class="toggle-lbl"><input type="checkbox" id="f-isoption" ${d.isOption ? 'checked' : ''}><span>This is an <strong>Option</strong> (excluded from the quote total)</span></label>
             </div>
             ${eligible.length ? `<div class="summary-pick" id="summary-pick">
@@ -1793,7 +2023,7 @@ window.BromarPages.quotes = {
           const eligible = totalEligible(q, sec.id);
           const rows = totalRows(sec, q);
           return `
-            <p class="hint">Choose how each costing appears in the total. <em>Separate</em> shows its own line, <em>Combined</em> folds it into one "Materials &amp; Labour" line, <em>Off</em> excludes it.</p>
+            <p class="hint">Each Costing Summary set to "Show in Quote Total" appears automatically as one line (name and price). Costings inside those summaries are not listed again. For any other costing, choose how it appears: <em>Separate</em> shows its own line, <em>Combined</em> folds it into one "Materials &amp; Labour" line, <em>Off</em> excludes it.</p>
             <div class="form-row"><label>Top text (optional)</label><textarea class="quote-input quote-textarea" id="f-total-top" rows="2" placeholder="Text above the total…">${escape(d.topText || '')}</textarea></div>
             ${eligible.length ? `<div class="total-pick">
               ${eligible.map(x => {
@@ -1813,7 +2043,9 @@ window.BromarPages.quotes = {
             <div class="form-row" style="max-width:280px"><label>Grand total label</label><input class="quote-input" id="f-total-label" value="${escape(d.grandLabel || 'Total (ex GST)')}"></div>
             <div class="total-preview">
               ${rows.map(r => `<div class="tp-line"><span>${escape(r.name)}</span><strong>${fmt(r.total)}</strong></div>`).join('')}
-              ${d.showGrand !== false ? `<div class="tp-line tp-grand"><span>${escape(d.grandLabel || 'Total (ex GST)')}</span><strong>${fmt(totalGrand(sec, q))}</strong></div>` : ''}
+              ${d.showGrand !== false ? `<div class="tp-line tp-grand"><span>${escape(d.grandLabel || 'Total (ex GST)')}</span><strong>${fmt(totalGrand(sec, q))}</strong></div>
+              <div class="tp-line"><span>GST (10%)</span><strong>${fmt(gstAmount(totalGrand(sec, q)))}</strong></div>
+              <div class="tp-line"><span>Total (inc GST)</span><strong>${fmt(totalGrand(sec, q) + gstAmount(totalGrand(sec, q)))}</strong></div>` : ''}
             </div>
             <label class="toggle-lbl" style="margin:0.4rem 0"><input type="checkbox" id="f-total-stdnote" ${d.useStdNote !== false ? 'checked' : ''}><span>Show the standard note below the total (auto-updates with the quote's validity period)</span></label>
             ${d.useStdNote !== false ? `<div class="std-note-preview">${escape(heldFirmNote(q))}</div>` : ''}
@@ -1919,7 +2151,11 @@ window.BromarPages.quotes = {
       Object.entries(map).forEach(([id, fn]) => {
         const el = document.getElementById(id); if (!el) return;
         const ev = el.tagName === 'SELECT' ? 'change' : 'input';
-        el.addEventListener(ev, () => { fn(el.value); queueSave(q); refreshRailAmounts(q); });
+        el.addEventListener(ev, () => {
+          fn(el.value);
+          if (id === 'd-status' && (el.value === 'accepted' || el.value === 'rejected')) { setOutcome(q, el.value).then(() => toast('Quote archived.')); return; }
+          queueSave(q); refreshRailAmounts(q);
+        });
       });
 
       // live-update the markup explanation as it's typed
@@ -1981,6 +2217,10 @@ window.BromarPages.quotes = {
         const railName = document.querySelector(`.rail-item-section[data-sid="${sec.id}"] .rail-name`);
         if (railName) railName.textContent = sec.name;
       });
+      document.querySelectorAll('.color-dot').forEach(b => b.addEventListener('click', async () => {
+        if (b.dataset.color) sec.color = b.dataset.color; else delete sec.color;
+        await saveQuoteNow(q); renderEditor();
+      }));
       const showEl = get('s-show');
       if (showEl) showEl.addEventListener('change', async e => { sec.show = e.target.checked; await saveQuoteNow(q); renderEditor(); });
       const intEl = get('s-internal');
@@ -2285,10 +2525,8 @@ window.BromarPages.quotes = {
         get('add-item').addEventListener('click', async () => { d.items.push({ desc: '', amount: 0 }); await saveQuoteNow(q); renderEditor(); });
       }
       if (meta.shape === 'summary') {
-        const st = get('f-show-total');
-        if (st) st.addEventListener('change', e => { d.showTotal = e.target.checked; queueSave(q); });
-        const roll = get('f-rollup');
-        if (roll) roll.addEventListener('change', e => { d.rollup = e.target.checked; queueSave(q); });
+        const inTot = get('f-in-total');
+        if (inTot) inTot.addEventListener('change', async e => { d.showInTotal = e.target.checked; await saveQuoteNow(q); renderEditor(); });
         const isOpt = get('f-isoption');
         if (isOpt) isOpt.addEventListener('change', async e => {
           d.isOption = e.target.checked;
@@ -2356,7 +2594,8 @@ window.BromarPages.quotes = {
       setVersionBadge(false);
       const internal = !!previewInternal;
       const visible = (q.sections || []).filter(s => internal ? true : clientVisible(s));
-      const canAccept = q.docType === 'quote';
+      const readOnlyRev = isSuperseded(q);
+      const canAccept = q.docType === 'quote' && !readOnlyRev;
       container.innerHTML = `
         <div class="page-title-wrapper editor-header preview-chrome">
           <button class="btn-secondary" id="back-btn">← Back</button>
@@ -2366,7 +2605,7 @@ window.BromarPages.quotes = {
               <button type="button" class="view-toggle-btn ${internal ? '' : 'active'}" id="view-client">Client view</button>
               <button type="button" class="view-toggle-btn ${internal ? 'active' : ''}" id="view-internal">Internal view</button>
             </div>
-            <button class="btn-secondary" id="edit-from-preview">Edit</button>
+            ${readOnlyRev ? '<span class="row-badge badge-amber">Superseded · read-only</span>' : '<button class="btn-secondary" id="edit-from-preview">Edit</button>'}
             <button class="btn-primary" id="export-from-preview">Export PDF</button>
           </div>
         </div>
@@ -2390,7 +2629,7 @@ window.BromarPages.quotes = {
       const vInternal = document.getElementById('view-internal');
       if (vClient) vClient.addEventListener('click', () => { if (previewInternal) { previewInternal = false; renderPreview(); } });
       if (vInternal) vInternal.addEventListener('click', () => { if (!previewInternal) { previewInternal = true; renderPreview(); } });
-      document.getElementById('edit-from-preview').addEventListener('click', () => openEditor(q.id));
+      document.getElementById('edit-from-preview')?.addEventListener('click', () => openEditor(q.id));
       document.getElementById('export-from-preview').addEventListener('click', () => exportPDF(q));
       document.querySelectorAll('.option-toggle').forEach(cb => {
         cb.addEventListener('change', async () => {
@@ -2403,8 +2642,8 @@ window.BromarPages.quotes = {
         });
       });
       if (canAccept) {
-        document.getElementById('approve-btn').addEventListener('click', async () => { q.status = 'accepted'; await saveQuoteNow(q); toast('Quote accepted.'); rerender(); });
-        document.getElementById('reject-btn').addEventListener('click', async () => { q.status = 'rejected'; await saveQuoteNow(q); toast('Quote declined.'); rerender(); });
+        document.getElementById('approve-btn').addEventListener('click', async () => { await setOutcome(q, 'accepted'); toast('Quote accepted and archived.'); rerender(); });
+        document.getElementById('reject-btn').addEventListener('click', async () => { await setOutcome(q, 'rejected'); toast('Quote declined and archived.'); rerender(); });
       }
     }
     function renderDocumentHeader(q) {
@@ -2556,7 +2795,9 @@ window.BromarPages.quotes = {
           const bottom = d.bottomText ? `<p class="doc-total-text doc-total-text-b">${escape(d.bottomText)}</p>` : '';
           body = `${top}<div class="doc-total-lines">
             ${rows.map(r => `<div class="doc-total-line"><span>${escape(r.name)}</span><strong>${fmt(r.total)}</strong></div>`).join('')}
-            ${d.showGrand !== false ? `<div class="doc-total-line doc-total-grand"><span>${escape((d.grandLabel || 'Total').replace(/\s*\(ex gst\)\s*$/i, ''))} <span class="doc-exgst">ex GST</span></span><strong>${fmt(totalGrand(s, q))}</strong></div>` : ''}
+            ${d.showGrand !== false ? `<div class="doc-total-line doc-total-grand"><span>${escape((d.grandLabel || 'Total').replace(/\s*\(ex gst\)\s*$/i, ''))} <span class="doc-exgst">ex GST</span></span><strong>${fmt(totalGrand(s, q))}</strong></div>
+            <div class="doc-total-line"><span>GST (10%)</span><strong>${fmt(gstAmount(totalGrand(s, q)))}</strong></div>
+            <div class="doc-total-line doc-total-grand" style="border-top:none;margin-top:0;padding-top:2px"><span>Total <span class="doc-exgst">inc GST</span></span><strong>${fmt(totalGrand(s, q) + gstAmount(totalGrand(s, q)))}</strong></div>` : ''}
           </div>${stdNote}${bottom}`;
           break;
         }
@@ -2943,6 +3184,12 @@ ${q.preparedBy || COMPANY.name}`;
             </div>
             <div class="form-row"><label><input type="radio" name="acc-mode" value="existing"> Use an existing job number (old system)</label>
               <input id="acc-jobnum" class="quote-input" placeholder="e.g. BA1042" autocomplete="off" spellcheck="false" disabled>
+            </div>
+            <div class="form-row"><label>Client PO Number <span class="field-hint">(optional)</span></label>
+              <input id="acc-po" class="quote-input" placeholder="Leave blank if not given yet" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="form-row"><label>Attach PO <span class="field-hint">(optional — PDF, image or email, max 20 MB)</span></label>
+              <input id="acc-po-file" type="file" class="quote-input" accept="${window.BromarUtils.PO_ACCEPT}">
             </div>`}
           </div>
           <div class="modal-footer">
@@ -2989,7 +3236,7 @@ ${q.preparedBy || COMPANY.name}`;
           const jt = types.find(t => String(t.id) === typeSel.value);
           if (!jt) { toast('Select a job type.'); typeSel.focus(); return; }
           saveBtn.disabled = true; saveBtn.textContent = 'Creating job…';
-          try { jobNum = await createJobRecord(q, jt); createdNew = true; }
+          try { jobNum = await createJobRecord(q, jt, dialog.querySelector('#acc-po').value.trim(), dialog.querySelector('#acc-po-file').files[0]); createdNew = true; }
           catch (err) {
             console.error('create_new_job failed', err);
             toast('Could not create job: ' + (err.message || err)); saveBtn.disabled = false; saveBtn.textContent = 'Approve & Create Job'; return;
@@ -2997,7 +3244,7 @@ ${q.preparedBy || COMPANY.name}`;
         }
         if (!already) { q.status = 'accepted'; q.acceptedAt = new Date().toISOString(); }
         q.acceptedJobNumber = jobNum;
-        const ok = await saveQuoteNow(q);
+        const ok = (already || q.archivedAt) ? await saveQuoteNow(q) : await archiveGroup(q, 'accepted');
         if (!ok) { toast(createdNew ? `Job ${jobNum} was created but the quote could not be saved. Set the job number on the quote manually.` : 'Could not save — not approved.'); saveBtn.disabled = false; return; }
         close();
         toast(already ? 'Job number updated.' : (createdNew ? `Approved — job ${jobNum} created.` : `Approved — linked to job ${jobNum}.`));
@@ -3015,7 +3262,7 @@ ${q.preparedBy || COMPANY.name}`;
 
     /* Create the job via RPC create_new_job, then copy quote details onto the
        register row. Returns the new job number; throws if the RPC fails. */
-    async function createJobRecord(q, jobType) {
+    async function createJobRecord(q, jobType, poNumber, poFile) {
       const { client, site } = matchClientSite(q);
       const clientId = client ? client.id : (site ? site.client_id : null);
       const { data: jobNum, error } = await sb().rpc('create_new_job', {
@@ -3026,6 +3273,7 @@ ${q.preparedBy || COMPANY.name}`;
       if (error) throw error;
       if (!jobNum) throw new Error('No job number returned');
       const extra = { notes: `From quote ${displayNumber(q)}` };
+      if (poNumber) extra.po_number = poNumber;
       if (q.nickname) extra.work_type = q.nickname;
       if (q.client) extra.client_name = q.client;
       if (q.siteName) extra.site_name = q.siteName;
@@ -3035,6 +3283,13 @@ ${q.preparedBy || COMPANY.name}`;
       const reg = () => sb().from('job_number_register');
       const { error: exErr } = await reg().update(extra).eq('job_number', jobNum).select();
       if (exErr) console.warn('Quote detail update failed:', exErr.message);
+      if (poFile) {   // PO upload failure must not undo the job; it can be re-attached on the Jobs page
+        try {
+          const poPatch = await window.BromarUtils.uploadPO(sb(), jobNum, poFile);
+          const { error: poErr } = await reg().update(poPatch).eq('job_number', jobNum).select();
+          if (poErr) throw poErr;
+        } catch (err) { console.warn('PO upload failed:', err); toast(`Job ${jobNum} created, but the PO file did not upload (${err.message || err}). Attach it on the Jobs page.`); }
+      }
       // Optional back-link column (db/migrations/2026-11-24_job_quote_link.sql); ignore if not applied yet.
       const { error: linkErr } = await reg().update({ quote_id: q.id }).eq('job_number', jobNum).select();
       if (linkErr) console.warn('quote_id link not saved (run the quote_id migration):', linkErr.message);
@@ -3169,7 +3424,9 @@ ${q.preparedBy || COMPANY.name}`;
             const bottom = d.bottomText ? `<p class="total-text">${escape(d.bottomText)}</p>` : '';
             body = `${top}<div class="total-block quote-total-sec">
               ${rows.map(r => `<div class="stage-row"><span>${escape(r.name)}</span><strong>${fmt(r.total)}</strong></div>`).join('')}
-              ${d.showGrand !== false ? `<div class="grand-total"><span>${escape((d.grandLabel || 'Total').replace(/\s*\(ex gst\)\s*$/i, ''))} <span class="pdf-exgst">ex GST</span></span><strong>${fmt(totalGrand(s, q))}</strong></div>` : ''}
+              ${d.showGrand !== false ? `<div class="grand-total"><span>${escape((d.grandLabel || 'Total').replace(/\s*\(ex gst\)\s*$/i, ''))} <span class="pdf-exgst">ex GST</span></span><strong>${fmt(totalGrand(s, q))}</strong></div>
+              <div class="stage-row"><span>GST (10%)</span><strong>${fmt(gstAmount(totalGrand(s, q)))}</strong></div>
+              <div class="stage-row"><span>Total inc GST</span><strong>${fmt(totalGrand(s, q) + gstAmount(totalGrand(s, q)))}</strong></div>` : ''}
             </div>${stdNote}${bottom}`;
             break;
           }
@@ -3191,7 +3448,8 @@ ${q.preparedBy || COMPANY.name}`;
      The .sheet table's thead/tfoot are invisible spacers that reserve
      that space on every page, so flowing content can never run
      underneath the footer. */
-  @page { size: A4; margin: 12mm; }
+  @page { size: A4; margin: 12mm;
+          @bottom-right { content: "Page " counter(page) " of " counter(pages); font: 7.5pt 'Outfit', Arial, sans-serif; color: #999; padding-right: 7mm; vertical-align: bottom; } }
 
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; font-family: 'Outfit', -apple-system, "Segoe UI", Arial, sans-serif; color: #1a1a1e; }
@@ -3204,6 +3462,7 @@ ${q.preparedBy || COMPANY.name}`;
   .sheet > tfoot > tr > td { border: 0; padding: 0 7mm; vertical-align: top; }
   .head-space { height: 7mm; }
   .foot-space { height: 12mm; }
+  .run-head { display: none; }
 
   .foot { display: flex; justify-content: space-between; align-items: center;
           border-top: 1px solid #e6e6e6; padding-top: 2.5mm;
@@ -3282,6 +3541,8 @@ ${q.preparedBy || COMPANY.name}`;
 
   /* ── TOTAL ── */
   .total-block { margin-top: 20px; padding-top: 12px; border-top: 2.5px solid #ea580c; break-inside: avoid; page-break-inside: avoid; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  /* Quote Total section: the heading's thin orange rule is the only line — no heavy rule above the rows */
+  .total-block.quote-total-sec { margin-top: 0; padding-top: 0; border-top: none; }
   .stage-row { display: flex; justify-content: space-between; align-items: baseline; gap: 20px; padding: 5px 0; border-bottom: 1px solid #eee; font-size: 10pt; }
   .stage-row span { color: #1a1a1e; font-weight: 600; }
   .stage-row strong { font-family: 'JetBrains Mono', monospace; color: #ea580c; font-weight: 700; white-space: nowrap; }
@@ -3309,6 +3570,8 @@ ${q.preparedBy || COMPANY.name}`;
     body { background: #fff; padding: 0; }
     .paper { width: auto; min-height: 0; padding: 0; box-shadow: none; }
     .foot { position: fixed; bottom: 0; left: 7mm; right: 7mm; }
+    .run-head { display: flex; justify-content: space-between; align-items: center; position: fixed; top: 0; left: 7mm; right: 7mm; font-size: 7pt; color: #999; }
+    .run-head img { height: 5mm; display: block; }
     .pdf-toolbar { display: none !important; }
   }
 </style></head><body>
@@ -3377,6 +3640,8 @@ ${q.preparedBy || COMPANY.name}`;
 
     </td></tr></tbody>
   </table>
+
+  <div class="run-head"><img src="${escape(logoUrl)}" alt=""><span>${escape(docLabel(q))} ${escape(docNumber)}</span></div>
 
   <div class="foot">
     <span>${escape(footerLeft)}</span>
@@ -3513,6 +3778,11 @@ ${q.preparedBy || COMPANY.name}`;
         .pill-green { background: #16a34a; } .pill-amber { background: #f59e0b; } .pill-red { background: #dc2626; }
         .quote-list { display: flex; flex-direction: column; gap: 0.5rem; }
         .empty-state { text-align: center; color: var(--text-secondary); padding: 3rem 1rem; font-size: 0.95rem; }
+        .quote-section-h { margin: 1rem 0 0.5rem; font-size: 0.95rem; }
+        .quote-group { margin-bottom: 0.5rem; }
+        .rev-list { margin: 0.25rem 0 0 1.5rem; display: flex; flex-direction: column; gap: 0.25rem; }
+        .rev-row { display: flex; gap: 1rem; flex-wrap: wrap; align-items: center; padding: 0.5rem 0.75rem; border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; font-size: 0.85rem; }
+        .rev-row:hover { background: var(--bg-secondary); }
         .quote-row { display: grid; grid-template-columns: 6px 1fr auto auto; gap: 1rem; align-items: center; padding: 1rem; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--bg-main); cursor: pointer; transition: all 0.2s ease; }
         .quote-row:hover { background: var(--card-hover); border-color: var(--accent); }
         .row-status { width: 6px; height: 36px; border-radius: 3px; }
@@ -3586,7 +3856,24 @@ ${q.preparedBy || COMPANY.name}`;
         .save-indicator.save-error { color: #fff; background: var(--error); opacity: 1; font-weight: 700; }
         [data-theme="dark"] .save-indicator.saved { color: #4ade80; }
         .builder-layout { display: grid; grid-template-columns: 340px 1fr; gap: 1.25rem; align-items: start; }
-        .builder-rail { padding: 1rem; position: sticky; top: calc(var(--header-height) + 1rem); align-self: start; max-height: calc(100vh - var(--header-height) - 2rem); overflow-y: auto; }
+        .builder-rail { padding: 1rem; position: sticky; top: calc(var(--header-height) + 1rem); align-self: start; height: calc(100vh - var(--header-height) - 2rem); overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+        .builder-rail::-webkit-scrollbar { width: 8px; }
+        .builder-rail::-webkit-scrollbar-track { background: transparent; }
+        .builder-rail::-webkit-scrollbar-thumb { background: var(--border); border-radius: 8px; }
+        .builder-rail::-webkit-scrollbar-thumb:hover { background: var(--text-secondary); }
+        .rail-tools { display: flex; gap: 0.4rem; margin-bottom: 0.5rem; }
+        .rail-find { flex: 1; min-width: 0; padding: 0.4rem 0.6rem; font-size: 0.82rem; }
+        .rail-collapse-btn { padding: 0.3rem 0.6rem; }
+        .rail-tile[style*="--tag"] { border-left: 4px solid var(--tag); }
+        .rail-group-head { display: flex; align-items: flex-start; gap: 0.15rem; }
+        .rail-group-main { flex: 1; min-width: 0; }
+        .rail-caret { background: transparent; border: none; color: var(--text-secondary); cursor: pointer; padding: 0.55rem 0.2rem; font-size: 0.9rem; line-height: 1; }
+        .rail-caret:hover { color: var(--accent); }
+        .rail-group-kids { margin-left: 1.1rem; }
+        .rail-group.collapsed .rail-group-kids { display: none; }
+        .color-pick { display: inline-flex; align-items: center; gap: 4px; margin-left: 0.5rem; }
+        .color-dot { width: 16px; height: 16px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; padding: 0; font-size: 0.55rem; color: var(--text-secondary); background: var(--bg-secondary); }
+        .color-dot.on { border-color: var(--text-primary); }
         .builder-main { padding: 1.5rem; min-height: 400px; }
         .rail-section { margin-bottom: 1rem; }
         .rail-label { font-size: 0.7rem; font-weight: 700; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.08em; padding: 0.4rem 0.5rem; }

@@ -29,17 +29,17 @@ window.BromarSearch = (() => {
   const SOURCES = [
     {
       label: 'Jobs', table: 'job_number_register',
-      cols: 'id,job_number,client_name,site_name,status,created_at',
-      fields: ['job_number', 'client_name', 'site_name', 'site_address'],
+      cols: 'id,job_number,po_number,client_name,site_name,status,created_at',
+      fields: ['job_number', 'po_number', 'client_name', 'site_name', 'site_address'],
       order: ['created_at', false],
-      map: r => ({ title: r.job_number, sub: [r.client_name, r.site_name].filter(Boolean).join(' · '), href: hashFor('jobs', { no: r.job_number }) })
+      map: r => ({ title: r.job_number, sub: [r.po_number ? 'PO ' + r.po_number : '', r.client_name, r.site_name].filter(Boolean).join(' · '), href: hashFor('jobs', { no: r.job_number }) })
     },
     {
       label: 'Quotes', table: 'quotes',
-      cols: 'id,root_number,version,nickname,site_name,client',
+      cols: 'id,root_number,version,nickname,site_name,client,archived_at',
       fields: ['root_number', 'nickname', 'site_name', 'client'],
       order: ['created_at', false],
-      map: r => ({ title: r.root_number + (r.version > 1 ? ' (v' + r.version + ')' : ''), sub: [r.nickname || r.site_name, r.client].filter(Boolean).join(' · '), href: hashFor('quotes', { id: r.id }) })
+      map: r => ({ title: r.root_number + (r.version > 1 ? ' (v' + r.version + ')' : ''), sub: [r.nickname || r.site_name, r.client, r.archived_at ? 'Archived' : ''].filter(Boolean).join(' · '), href: hashFor('quotes', { id: r.id }) })
     },
     {
       label: 'Clients', table: 'clients',
